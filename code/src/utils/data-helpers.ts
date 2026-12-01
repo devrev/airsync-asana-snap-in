@@ -375,9 +375,16 @@ async function extractTaskRecord(
     }
   }
 
-  // Fetch comments when comments or attachments are in scope (attachments need
-  // comment text for inline attachment GID discovery).
-  if (adapter.shouldExtract(ItemType.COMMENTS) || adapter.shouldExtract(ItemType.ATTACHMENTS)) {
+  // SDK 2.3 preserves this platform field but does not include it in its scope type.
+  const scope: Record<string, { extract: boolean; extract_attachments?: boolean }> = adapter.extractionScope;
+  const taskType = depth === 0 ? ItemType.TASKS : ItemType.SUBTASKS;
+  const includeTaskAttachments = scope[taskType]?.extract_attachments === true;
+  const includeCommentAttachments = scope[ItemType.COMMENTS]?.extract_attachments === true;
+  const includeAttachments = (task.attachments?.length ?? 0) > 0 && (includeTaskAttachments || includeCommentAttachments);
+  const includeComments = adapter.shouldExtract(ItemType.COMMENTS);
+
+  // Stories identify comment-owned files in Asana's task-level attachment list.
+  if (includeComments || includeAttachments) {
     const comments = await fetchCommentsForTask(task.gid ?? '', asanaClient);
     const inlineAttachmentGids = extractInlineAttachmentGids(task.html_notes);
 
@@ -409,12 +416,13 @@ async function extractTaskRecord(
       }
     }
 
-    if (adapter.shouldExtract(ItemType.ATTACHMENTS)) {
-      const attachments = extractAttachmentsFromTask(task, inlineAttachmentGids, attachmentToCommentMap).filter(
-        (attachment) => !!attachment.download_url
-      );
-
+    if (includeAttachments) {
+      const attachments = extractAttachmentsFromTask(task, inlineAttachmentGids, attachmentToCommentMap);
       const filteredAttachments = attachments.filter((attachment) => {
+        const ownedByComment = attachmentToCommentMap.has(attachment.gid ?? '');
+        if (!(ownedByComment ? includeCommentAttachments : includeTaskAttachments) || !attachment.download_url) {
+          return false;
+        }
         const createdAt = attachment.created_at;
         if (extractFrom && !(createdAt && createdAt >= extractFrom)) return false;
         if (extractTo && createdAt && createdAt > extractTo) return false;
@@ -431,7 +439,7 @@ async function extractTaskRecord(
       }
     }
 
-    if (adapter.shouldExtract(ItemType.COMMENTS)) {
+    if (includeComments) {
       const filteredComments = comments.filter((comment) => {
         if (comment.gid && attachmentCommentGids.has(comment.gid)) {
           const createdAt = comment.created_at;

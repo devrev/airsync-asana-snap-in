@@ -111,7 +111,7 @@ describe('production error regressions', () => {
       { gid: 'foreign', name: 'Foreign', type: 'text', text_value: 'omit' },
     ] };
     const buffer = { tasks: [], subtasks: [], comments: [], attachments: [], links: [] } as any;
-    const adapter = { shouldExtract: () => false, state: { taskFieldIds: ['known'] } };
+    const adapter = { shouldExtract: () => false, extractionScope: {}, state: { taskFieldIds: ['known'] } };
     await extractTaskWithSubtasks(task as any, {} as any, 'selected', buffer, adapter as any);
     const normalized = normalizeAsanaTask(buffer.tasks[0]);
     expect(normalized.data).toMatchObject({ section: 'selected-section', known: 'keep' });
@@ -123,7 +123,7 @@ describe('production error regressions', () => {
   it('does not import another project section when the selected project has none', async () => {
     const task = { gid: 'task', memberships: [{ project: { gid: 'other' }, section: { gid: 'other-section' } }] };
     const buffer = { tasks: [], subtasks: [], comments: [], attachments: [], links: [] } as any;
-    const adapter = { shouldExtract: () => false, state: {} };
+    const adapter = { shouldExtract: () => false, extractionScope: {}, state: {} };
     await extractTaskWithSubtasks(task as any, {} as any, 'selected', buffer, adapter as any);
     expect(normalizeAsanaTask(buffer.tasks[0]).data).toHaveProperty('section', null);
   });

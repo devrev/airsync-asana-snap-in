@@ -5,6 +5,8 @@
 
 Asana AirSync connector for DevRev. This is the source of the snap-in published to the DevRev marketplace. See the [Asana AirSync documentation](https://developer.devrev.ai/snap-in-development/tutorials/airsync/asana) for detailed setup and usage instructions.
 
+Imports include downloadable files for tasks, subtasks, and comments whose attachment sync is enabled in the import configuration.
+
 ## Prerequisites
 
 - Node.js 20+

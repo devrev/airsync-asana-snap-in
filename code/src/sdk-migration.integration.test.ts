@@ -231,6 +231,53 @@ describe('SDK v2 migration over HTTP', () => {
     expect(resumed.state?.connectorState.users.completed).toBe(true);
   });
 
+  it.each([true, false, undefined])('uses the task attachment flag (%s) during an initial sync', async (extractAttachments) => {
+    const objects = JSON.stringify({ tasks: { extract: true, extract_attachments: extractAttachments } });
+    server.setRoute({ method: 'GET', path: '/worker_data_url.get', status: 200, body: {
+      state: JSON.stringify({ ...structuredClone(initialState), snapInVersionId: 'test_snap_in_version_id' }),
+      objects,
+    } });
+    server.setRoute({ method: 'GET', path: '/api/1.0/projects/project/tasks', status: 200, body: { data: [{
+      gid: 'task',
+      name: 'Task with a file',
+      attachments: [{ gid: 'file', name: 'file.txt', download_url: 'https://example.com/file.txt' }],
+    }] } });
+    server.setRoute({ method: 'GET', path: '/api/1.0/tasks/task/stories', status: 200, body: { data: [] } });
+    const input = event();
+    input.payload.event_context.mode = 'INITIAL';
+
+    const { callback, state } = await runWorker('data-extraction', input);
+
+    expect(callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'tasks', item_count: 1 }));
+    const expectedCount = extractAttachments === true ? 1 : 0;
+    expect(state?.connectorState.attachments.total).toBe(expectedCount);
+    const attachmentArtifacts = (callback.event_data.artifacts ?? [])
+      .filter((artifact) => (artifact as { item_type: string }).item_type === 'attachments');
+    expect(attachmentArtifacts).toHaveLength(expectedCount);
+
+    server.resetRoutes();
+    server.setRoute({ method: 'GET', path: '/worker_data_url.get', status: 200, body: { state: JSON.stringify(state), objects } });
+    server.setRoute({ method: 'GET', path: '/internal/airdrop.artifacts.download-url', status: 200,
+      body: { download_url: `${server.baseUrl}/attachment-descriptors` } });
+    server.setRoute({ method: 'GET', path: '/attachment-descriptors', status: 200, bodyBuffer: gzipSync(
+      JSON.stringify({ id: 'file', file_name: 'file.txt', parent_id: 'task', url: 'https://example.com/file.txt' }) + '\n'
+    ) });
+    server.setRoute({ method: 'GET', path: '/api/1.0/attachments/file', status: 200,
+      body: { data: { download_url: `${server.baseUrl}/file-content` } } });
+    const file = Buffer.from('Asana attachment');
+    server.setRoute({ method: 'GET', path: '/file-content', status: 200,
+      bodyBuffer: file, headers: { 'Content-Length': String(file.length) } });
+
+    input.payload.event_type = EventType.StartExtractingAttachments;
+    const streamed = await runWorker('attachments-extraction', input);
+    expect(streamed.callback.event_type).toBe('ATTACHMENT_EXTRACTION_DONE');
+    expect(server.getRequestCount('GET', '/file-content')).toBe(expectedCount);
+    const associations = (streamed.callback.event_data.artifacts ?? [])
+      .filter((artifact) => (artifact as { item_type: string }).item_type === 'ssor_attachment');
+    expect(associations).toHaveLength(expectedCount);
+  });
+
   it('resumes an incremental nested branch after a 429 without replaying a completed root', async () => {
     const tasksPath = '/api/1.0/projects/project/tasks';
     const branchPath = '/api/1.0/tasks/intermediate/subtasks';

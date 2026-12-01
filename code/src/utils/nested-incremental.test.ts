@@ -20,6 +20,7 @@ function fixture(options?: { rootTime?: string; intermediateTime?: string; leafT
     isTimeout: false,
     state,
     event: { payload: { event_context: { extract_from: from, extract_to: to } } },
+    extractionScope: { subtasks: { extract: !options?.excludeSubtasks, extract_attachments: !options?.excludeSubtasks } },
     shouldExtract: (type: string) => !(options?.excludeSubtasks && type === ItemType.SUBTASKS),
     getRepo: (type: string) => ({ push: async (items: any[]) => records.set(type, [...(records.get(type) ?? []), ...items]) }),
     mappers: { getByExternalId: jest.fn().mockResolvedValue(null) },

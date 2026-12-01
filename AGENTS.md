@@ -70,6 +70,8 @@ flowchart LR
 3. **Workers**: Extraction workers register with `processExtractionTask()` and loading workers with `processLoadingTask()`. Their task receives a phase-specific adapter and returns a `TaskResult` with success, progress, delay, or error status. The SDK handles event emission and timeout defaults. Extraction adapters expose repos and attachment streaming; loading adapters expose item and attachment loading.
 4. **Data flow**: Data fetched from Asana is normalized (Asana format to DevRev format) and pushed to repos via `adapter.getRepo(itemType)?.push(items)`. The SDK uploads repo contents as JSONL artifacts to the AirSync platform.
 
+During data extraction, attachment descriptors follow the owning task, subtask, or comment type's `extract_attachments` flag in the platform extraction scope. The `attachments` repository queues those descriptors for the streaming worker.
+
 ## Repository Structure
 
 ```

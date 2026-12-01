@@ -338,6 +338,8 @@ Data extraction (`data-extraction.ts`) uses a **buffer-and-flush** pattern to en
 
 Attachments are extracted from task properties during data extraction. Each task includes an `attachments` array with `download_url` and `name` (requested via opt_fields). The normalized attachment contains: `id` (GID), `url` (download_url), `file_name` (name), `parent_id`, and `inline` flag.
 
+The connector collects file descriptors only when the owning record type (`tasks`, `subtasks`, or `comments`) has `extract_attachments: true` in the platform scope. An absent or false flag skips files independently of record extraction. The SDK uses the `attachments` repository to pass those descriptors to the streaming worker.
+
 **Inline attachments:** The connector identifies inline images by scanning `html_notes` (task descriptions) and `html_text` (comments) for `<img>` tags with `data-asana-type="attachment"`. These are marked with `inline: true`. Comment-attached images are mapped to their parent comment GID rather than the task GID.
 
 **Forward (extraction):** The `download_url` stored during data extraction is not used for downloading, because it expires within minutes and the attachments phase can run much later. Before each download, the `stream` function calls `GET /attachments/{gid}` (`getAttachment`) for a fresh URL. Batch size is 10 attachments per batch: at 50, parallel DNS lookups and sockets exhausted the Lambda (`EMFILE`, `getaddrinfo EBUSY`). During time-scoped or incremental sync, attachments are filtered by `created_at` against both `extract_from` (lower bound) and `extract_to` (upper bound).

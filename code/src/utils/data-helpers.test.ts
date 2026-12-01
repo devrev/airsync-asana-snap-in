@@ -611,10 +611,18 @@ describe('extractTaskWithSubtasks', () => {
   }
 
   // mappedGids: attachment GIDs that already have an artifact mapping; anything else has no mapping.
-  function createMockAdapter(options?: { mappedGids?: string[] }) {
+  function createMockAdapter(options?: {
+    mappedGids?: string[];
+    attachmentScope?: Record<string, { extract: boolean; extract_attachments?: boolean }>;
+  }) {
     const mapped = new Set(options?.mappedGids ?? []);
     return {
       shouldExtract: jest.fn().mockReturnValue(true),
+      extractionScope: options?.attachmentScope ?? {
+        tasks: { extract: true, extract_attachments: true },
+        subtasks: { extract: true, extract_attachments: true },
+        comments: { extract: true, extract_attachments: true },
+      },
       event: {
         payload: { event_context: { sync_unit: 'sync-unit-1' } },
       },
@@ -710,34 +718,46 @@ describe('extractTaskWithSubtasks', () => {
     expect(buffer.attachments[0].gid).toBe('att1');
   });
 
-  it('should re-parent a comment-attached file to its comment', async () => {
-    const task = {
-      gid: 't1',
-      attachments: [
-        { gid: 'att1', name: 'spec.pdf', download_url: 'https://example.com/spec.pdf' },
-        { gid: 'att2', name: 'task-level.pdf', download_url: 'https://example.com/task.pdf' },
-      ],
-    };
-    const client = createMockAsanaClient({
-      stories: [
-        {
-          gid: 'c1',
-          type: 'comment',
-          text: 'See attached',
-          created_at: '2024-01-01T00:00:00Z',
-          attachments: [{ gid: 'att1', name: 'spec.pdf' }],
-        },
-      ],
-    });
-    const buffer = createEmptyBuffer();
+  it.each([
+    [0, true, false, true, ['c1', 't1']],
+    [0, true, false, false, ['t1']],
+    [0, false, true, true, ['c1']],
+    [1, false, true, false, ['t1']],
+    [1, true, false, true, ['c1']],
+  ] as const)(
+    'uses the owner scope at depth %i (tasks %s, subtasks %s, comments %s)',
+    async (depth, taskFiles, subtaskFiles, commentFiles, expectedParents) => {
+      const task = {
+        gid: 't1',
+        attachments: [
+          { gid: 'att1', name: 'spec.pdf', download_url: 'https://example.com/spec.pdf' },
+          { gid: 'att2', name: 'task-level.pdf', download_url: 'https://example.com/task.pdf' },
+        ],
+      };
+      const client = createMockAsanaClient({
+        stories: [
+          {
+            gid: 'c1',
+            type: 'comment',
+            text: 'See attached',
+            created_at: '2024-01-01T00:00:00Z',
+            attachments: [{ gid: 'att1', name: 'spec.pdf' }],
+          },
+        ],
+      });
+      const buffer = createEmptyBuffer();
 
-    await extractTaskWithSubtasks(task as any, client, 'proj1', buffer, createMockAdapter(), 0);
+      const adapter = createMockAdapter({ attachmentScope: {
+        tasks: { extract: true, extract_attachments: taskFiles },
+        subtasks: { extract: true, extract_attachments: subtaskFiles },
+        comments: { extract: true, extract_attachments: commentFiles },
+      } });
+      await extractTaskWithSubtasks(task as any, client, 'proj1', buffer, adapter, depth);
 
-    const commentAtt = buffer.attachments.find((a) => a.gid === 'att1');
-    const taskAtt = buffer.attachments.find((a) => a.gid === 'att2');
-    expect(commentAtt?.parent_id).toBe('c1'); // re-parented to the comment
-    expect(taskAtt?.parent_id).toBe('t1'); // unclaimed attachment stays on the task
-  });
+      expect(buffer.attachments.map((file) => file.parent_id)).toEqual(expectedParents);
+      expect(buffer.comments.map((comment) => comment.gid)).toEqual(['c1']);
+    }
+  );
 
   it('should extract a comment that carries an attachment even with empty text', async () => {
     const task = {
@@ -979,8 +999,8 @@ describe('extractTaskWithSubtasks', () => {
       stories: [{ gid: 'c1', type: 'comment', text: 'A comment' }],
     });
     const buffer = createEmptyBuffer();
-    const adapter = createMockAdapter();
-    adapter.shouldExtract.mockImplementation((type: string) => type !== ItemType.COMMENTS && type !== ItemType.ATTACHMENTS);
+    const adapter = createMockAdapter({ attachmentScope: {} });
+    adapter.shouldExtract.mockImplementation((type: string) => type !== ItemType.COMMENTS);
 
     await extractTaskWithSubtasks(task as any, client, 'proj1', buffer, adapter, 0);
 
@@ -1000,8 +1020,10 @@ describe('extractTaskWithSubtasks', () => {
       stories: [{ gid: 'c1', type: 'comment', text: 'A real comment', created_at: '2024-01-01T00:00:00Z' }],
     });
     const buffer = createEmptyBuffer();
-    const adapter = createMockAdapter();
-    adapter.shouldExtract.mockImplementation((type: string) => type !== ItemType.ATTACHMENTS);
+    const adapter = createMockAdapter({ attachmentScope: {
+      tasks: { extract: true, extract_attachments: false },
+      comments: { extract: true, extract_attachments: false },
+    } });
 
     await extractTaskWithSubtasks(task as any, client, 'proj1', buffer, adapter, 0);
 
@@ -1020,7 +1042,10 @@ describe('extractTaskWithSubtasks', () => {
       stories: [{ gid: 'c1', type: 'comment', text: 'A real comment' }],
     });
     const buffer = createEmptyBuffer();
-    const adapter = createMockAdapter();
+    const adapter = createMockAdapter({ attachmentScope: {
+      tasks: { extract: true, extract_attachments: true },
+      comments: { extract: false, extract_attachments: false },
+    } });
     adapter.shouldExtract.mockImplementation((type: string) => type !== ItemType.COMMENTS);
 
     await extractTaskWithSubtasks(task as any, client, 'proj1', buffer, adapter, 0);
@@ -1763,6 +1788,7 @@ describe('extractTasks', () => {
     return {
       isTimeout: overrides?.isTimeout ?? false,
       shouldExtract: jest.fn().mockReturnValue(true),
+      extractionScope: {},
       event: {
         payload: {
           event_context: {
@@ -2019,6 +2045,7 @@ describe('expired pagination token recovery', () => {
       return {
         isTimeout: false,
         shouldExtract: jest.fn().mockReturnValue(true),
+        extractionScope: {},
         event: { payload: { event_context: {} } },
         state: {
           tasks: { completed: false, offset, total: 139, lastExtractedTaskIndex },
