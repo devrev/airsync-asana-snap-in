@@ -190,9 +190,11 @@ Group memberships are forward-only.
 | `groups`           | `permission_groups`| `use_directly`       | Yes     | No      |
 | `object_access`    | `object_access`    | `make_object_access` | Yes     | No      |
 
-Access rules are derived from Asana project memberships. Each distinct access level (`admin`, `editor`, `commenter`, `viewer`) produces a separate access rule record. Commenter access is split into two rules: one for tasks/subtasks (read-only) and one for comments (create + read). For `public_to_workspace` projects, all workspace users are added as viewers.
+Access rules are derived from Asana project memberships. Each distinct access level (`admin`, `editor`, `commenter`, `viewer`) produces a separate access rule record. Commenters get read access to tasks and subtasks, and comments inherit their parent's access. For `public_to_workspace` projects, workspace users and teams are added as viewers.
 
-Access rules have their own extraction step after tasks, scope check, and completion state. If permission extraction is interrupted or rate-limited, a continuation retries it even when task extraction has already completed. Policies remain full snapshots on each run.
+Access rules have their own extraction step after tasks, scope check, and completion state. If permission extraction is interrupted or rate-limited, a continuation retries it even when task extraction has already completed.
+
+Incremental runs still read project visibility and all applicable membership pages. The connector sorts and deduplicates principals and fingerprints the complete normalized policy set without generated timestamps. It emits the full set when the fingerprint changes or on the next sync after the sync unit's stable 20–24 hour refresh interval expires. The SDK uploads the artifact before saving the fingerprint and emission time. This checkpoint does not confirm import, so an unapplied change may persist until a scheduled refresh succeeds. If the set is empty, the connector clears its checkpoint and emits no policy artifact. The loader does not support clearing the final unified policy with an empty snapshot, so previously imported grants can remain while the source set is empty.
 
 ## 2.3 Endpoints
 

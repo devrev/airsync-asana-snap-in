@@ -499,6 +499,48 @@ describe('SDK v2 migration over HTTP', () => {
     expect(server.getRequestCount('GET', membershipsPath)).toBe(1);
   });
 
+  it('skips unchanged policy uploads and preserves the checkpoint when a changed upload fails', async () => {
+    const setup = (state: unknown, principal: string) => {
+      server.resetRoutes();
+      server.setRoute({ method: 'GET', path: '/api/1.0/projects/project', status: 200,
+        body: { data: { gid: 'project', privacy_setting: 'private' } } });
+      server.setRoute({ method: 'GET', path: '/worker_data_url.get', status: 200, body: {
+        state: JSON.stringify(state), objects: JSON.stringify({ access_rules: { extract: true } }),
+      } });
+      server.setRoute({ method: 'GET', path: '/api/1.0/memberships', status: 200, body: { data: [
+        { member: { gid: principal, resource_type: 'user' }, access_level: 'viewer' },
+      ] } });
+    };
+    const input = event();
+    input.payload.event_context.mode = 'INCREMENTAL';
+    setup({ ...structuredClone(initialState), snapInVersionId: 'test_snap_in_version_id' }, 'u1');
+    const first = await runWorker('data-extraction', input);
+    expect(first.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(first.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules' }));
+    const checkpoint = first.state?.connectorState.lastEmittedAccessRules;
+    expect(checkpoint).toBeDefined();
+
+    setup(first.state, 'u1');
+    const unchanged = await runWorker('data-extraction', input);
+    expect(unchanged.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(unchanged.callback.event_data.artifacts).toEqual([]);
+    expect(unchanged.state?.connectorState.access_rules).toEqual({ completed: true, total: 0 });
+    expect(unchanged.state?.connectorState.lastEmittedAccessRules).toEqual(checkpoint);
+
+    setup(unchanged.state, 'u2');
+    server.setRoute({ method: 'POST', path: '/file-upload-url', status: 400, body: {} });
+    const failed = await runWorker('data-extraction', input);
+    expect(failed.callback.event_type).toBe('DATA_EXTRACTION_ERROR');
+    expect(server.getRequestCount('POST', '/file-upload-url')).toBeGreaterThan(0);
+    expect(failed.state).toBeUndefined();
+
+    setup(unchanged.state, 'u2');
+    const retry = await runWorker('data-extraction', input);
+    expect(retry.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(retry.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules' }));
+    expect(retry.state?.connectorState.lastEmittedAccessRules?.fingerprint).not.toBe(checkpoint?.fingerprint);
+  });
+
   it('resumes group extraction through the real SDK after a membership rate limit', async () => {
     const teamPath = '/api/1.0/workspaces/workspace/teams';
     const memberPath = (id: string) => `/api/1.0/teams/${id}/team_memberships`;

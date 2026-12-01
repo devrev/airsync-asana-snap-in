@@ -1,4 +1,5 @@
-import { ExtractionAdapter } from '@devrev/airsync-sdk';
+import { createHash } from 'node:crypto';
+import { ExtractionAdapter, SyncMode } from '@devrev/airsync-sdk';
 
 import { AsanaClient } from '@asana/api-client';
 import { AccessLevel, ItemType } from '@asana/constants';
@@ -14,6 +15,14 @@ const ACCESS_LEVEL_PRIVILEGES: Record<string, AsanaAccessRulePrivilege[]> = {
   [AccessLevel.VIEWER]: ['read'],
 };
 
+const HOUR_MS = 60 * 60 * 1000;
+
+/** Spread refreshes predictably across sync units without delaying them past 24 hours. */
+function refreshIntervalMs(syncUnitId: string): number {
+  const offset = createHash('sha256').update(syncUnitId).digest().readUInt32BE();
+  return 20 * HOUR_MS + (offset % (4 * HOUR_MS));
+}
+
 /**
  * Fetch all project memberships with pagination.
  * Returns the raw list of ProjectMembershipCompact objects.
@@ -26,7 +35,8 @@ async function fetchAllProjectMemberships(asanaClient: AsanaClient): Promise<Asa
     const response = await asanaClient.getProjectMembershipsForProject({
       ...(offset ? { offset } : {}),
     });
-    const page = response.data?.data || [];
+    const page = response.data?.data;
+    if (!Array.isArray(page)) throw new Error('Asana returned an invalid project memberships page.');
     memberships.push(...page);
     offset = response.data?.next_page?.offset || '';
   } while (offset);
@@ -45,7 +55,8 @@ async function getAllWorkspaceTeamGids(asanaClient: AsanaClient): Promise<string
     const response = await asanaClient.getTeamsForWorkspace({
       ...(offset ? { offset } : {}),
     });
-    const teams = response.data?.data || [];
+    const teams = response.data?.data;
+    if (!Array.isArray(teams)) throw new Error('Asana returned an invalid workspace teams page.');
     for (const team of teams) {
       if (team.gid) {
         teamGids.push(team.gid);
@@ -68,7 +79,8 @@ async function getAllExtractedUserGids(asanaClient: AsanaClient): Promise<string
     const response = await asanaClient.getUsersForWorkspace({
       ...(offset ? { offset } : {}),
     });
-    const users = response.data?.data || [];
+    const users = response.data?.data;
+    if (!Array.isArray(users)) throw new Error('Asana returned an invalid workspace users page.');
     for (const user of users) {
       if (user.gid) {
         userGids.push(user.gid);
@@ -187,28 +199,51 @@ export async function extractPermissions(
     return;
   }
 
-  // Build access rules per access level
+  // Build the complete snapshot in a stable order regardless of Asana page order.
   // Only tasks and subtasks support object-level access; comments inherit from parent
   const allAccessLevels = new Set([...Object.keys(accessLevelUsers), ...Object.keys(accessLevelGroups)]);
   const recordTypes = ['tasks', 'subtasks'];
 
-  for (const level of allAccessLevels) {
-    const userIds = accessLevelUsers[level] ?? [];
-    const groupIds = accessLevelGroups[level] ?? [];
-
+  const rules = [];
+  for (const level of [...allAccessLevels].sort()) {
+    const userIds = [...new Set(accessLevelUsers[level])].sort();
+    const groupIds = [...new Set(accessLevelGroups[level])].sort();
     if (userIds.length === 0 && groupIds.length === 0) continue;
-
     const privileges = ACCESS_LEVEL_PRIVILEGES[level] ?? ACCESS_LEVEL_PRIVILEGES[AccessLevel.VIEWER];
-
-    const rule = normalizeAsanaAccessRule({
+    rules.push(normalizeAsanaAccessRule({
       accessLevel: level,
       userIds,
       groupIds,
       privileges,
       recordTypes,
-    });
-    await adapter.getRepo(ItemType.ACCESS_RULES)?.push([rule]);
-    adapter.state.access_rules.total += 1;
+    }));
+  }
+
+  const previous = adapter.state.lastEmittedAccessRules;
+  if (rules.length === 0) {
+    if (previous) console.warn('Asana returned no grants. AirSync cannot clear an empty unified policy snapshot.');
+    // Omission cannot clear previous grants. If grants reappear, send a fresh snapshot.
+    delete adapter.state.lastEmittedAccessRules;
+  } else {
+    const { mode, sync_unit_id: syncUnitId } = adapter.event.payload.event_context;
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify(rules.map(({ id, data }) => ({ id, data }))))
+      .digest('hex');
+    const now = Date.now();
+    const age = previous ? now - previous.emittedAtMs : Infinity;
+    const skip = mode === SyncMode.INCREMENTAL && previous?.fingerprint === fingerprint &&
+      age >= 0 && age < refreshIntervalMs(syncUnitId);
+
+    if (skip) {
+      console.log('Asana access rules are unchanged and not due for refresh.');
+    } else {
+      const repo = adapter.getRepo(ItemType.ACCESS_RULES);
+      if (!repo) throw new Error('Asana access rules extraction repository is unavailable.');
+      await repo.push(rules);
+      // SDK finalization uploads buffered records before persisting this state.
+      adapter.state.lastEmittedAccessRules = { fingerprint, emittedAtMs: Date.now() };
+      adapter.state.access_rules.total += rules.length;
+    }
   }
 
   adapter.state.groups.completed = true;

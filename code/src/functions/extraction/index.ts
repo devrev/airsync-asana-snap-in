@@ -18,6 +18,7 @@ export interface TaskTraversalFrame {
 // process for a particular record type (users, tasks, or attachments) is finished.
 export interface ExtractorState {
   taskFieldIds?: string[];
+  lastEmittedAccessRules?: { fingerprint: string; emittedAtMs: number };
   users: {
     completed: boolean;
     offset: string;

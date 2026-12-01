@@ -1,4 +1,4 @@
-import { ItemType } from '@asana/constants';
+import { SyncMode } from '@devrev/airsync-sdk';
 
 import { extractPermissions } from './permissions-helpers';
 
@@ -8,6 +8,7 @@ describe('extractPermissions', () => {
   function createPermissionsAdapter(overrides?: { isTimeout?: boolean; accessRulesCompleted?: boolean }) {
     return {
       isTimeout: overrides?.isTimeout ?? false,
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit-1' } } },
       state: {
         groups: { completed: false, offset: '', total: 0 },
         group_memberships: { completed: false, total: 0 },
@@ -130,10 +131,7 @@ describe('extractPermissions', () => {
     expect(adapter.state.access_rules.total).toBe(2);
 
     // Verify the viewer rule includes permission_groups
-    const pushCalls = (adapter.getRepo(ItemType.ACCESS_RULES)?.push as jest.Mock).mock.calls;
-    const viewerRule = pushCalls.find(
-      (call: any) => call[0][0].id === 'access_rule_viewer'
-    )?.[0][0];
+    const viewerRule = mockPush.mock.calls[0][0].find((rule: any) => rule.id === 'access_rule_viewer');
     expect(viewerRule).toBeDefined();
     expect(viewerRule.data.permission_groups).toEqual(['t1', 't2']);
   });
@@ -162,8 +160,7 @@ describe('extractPermissions', () => {
     // Only the two direct members produce rules: admin (u1) + viewer (u2). No groups.
     expect(adapter.state.access_rules.total).toBe(2);
 
-    const pushCalls = (adapter.getRepo(ItemType.ACCESS_RULES)?.push as jest.Mock).mock.calls;
-    const viewerRule = pushCalls.find((call: any) => call[0][0].id === 'access_rule_viewer')?.[0][0];
+    const viewerRule = mockPush.mock.calls[0][0].find((rule: any) => rule.id === 'access_rule_viewer');
     expect(viewerRule).toBeDefined();
     // Bob is the only viewer; no workspace teams leaked in as groups.
     expect(viewerRule.data.permission_users).toEqual(['u2']);
@@ -187,8 +184,7 @@ describe('extractPermissions', () => {
     expect(client.getTeamsForWorkspace).not.toHaveBeenCalled();
     expect(adapter.state.access_rules.total).toBe(2);
 
-    const pushCalls = (adapter.getRepo(ItemType.ACCESS_RULES)?.push as jest.Mock).mock.calls;
-    const viewerRule = pushCalls.find((call: any) => call[0][0].id === 'access_rule_viewer')?.[0][0];
+    const viewerRule = mockPush.mock.calls[0][0].find((rule: any) => rule.id === 'access_rule_viewer');
     expect(viewerRule).toBeDefined();
     // Only the directly-added team, not team-2.
     expect(viewerRule.data.permission_groups).toEqual(['team-1']);
@@ -239,5 +235,73 @@ describe('extractPermissions', () => {
 
     expect(adapter.state.access_rules.completed).toBe(true);
     expect(adapter.state.access_rules.total).toBe(0);
+  });
+
+  const admin = { memberGid: 'u1', memberType: 'user', memberName: 'Alice', accessLevel: 'admin' };
+  const viewer = { memberGid: 'u2', memberType: 'user', memberName: 'Bob', accessLevel: 'viewer' };
+
+  async function nextIncremental(adapter: ReturnType<typeof createPermissionsAdapter>, options: Parameters<typeof createPermissionsClient>[0]) {
+    adapter.state.access_rules = { completed: false, total: 0 };
+    mockPush.mockClear();
+    await extractPermissions(createPermissionsClient(options), adapter);
+  }
+
+  it('skips reordered and duplicate grants before refresh, then resends them by 24 hours', async () => {
+    const start = Date.UTC(2026, 0, 1);
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+    const adapter = createPermissionsAdapter();
+    await extractPermissions(createPermissionsClient({ memberships: [admin, viewer] }), adapter);
+    const first = adapter.state.lastEmittedAccessRules;
+
+    clock.mockReturnValue(start + 19 * 60 * 60 * 1000);
+    await nextIncremental(adapter, { memberships: [viewer, admin, viewer] });
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(adapter.state.access_rules).toEqual({ completed: true, total: 0 });
+    expect(adapter.state.lastEmittedAccessRules).toEqual(first);
+
+    clock.mockReturnValue(start + 24 * 60 * 60 * 1000);
+    await nextIncremental(adapter, { memberships: [viewer, admin] });
+    expect(mockPush.mock.calls[0][0]).toHaveLength(2);
+    expect(adapter.state.lastEmittedAccessRules).toEqual({ fingerprint: first.fingerprint, emittedAtMs: Date.now() });
+  });
+
+  it('sends the complete remaining policy set immediately when the project becomes private', async () => {
+    const adapter = createPermissionsAdapter();
+    const editor = { ...viewer, accessLevel: 'editor' };
+    await extractPermissions(createPermissionsClient({
+      privacySetting: 'public_to_workspace', memberships: [admin, editor], workspaceUsers: [{ gid: 'workspace-viewer' }],
+    }), adapter);
+
+    await nextIncremental(adapter, { memberships: [admin, editor] });
+
+    expect(mockPush.mock.calls[0][0].map((rule: any) => rule.id)).toEqual(['access_rule_admin', 'access_rule_editor']);
+  });
+
+  it('resends grants that reappear after an empty snapshot', async () => {
+    const adapter = createPermissionsAdapter();
+    await extractPermissions(createPermissionsClient({ memberships: [admin] }), adapter);
+
+    await nextIncremental(adapter, { memberships: [] });
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(adapter.state.lastEmittedAccessRules).toBeUndefined();
+
+    await nextIncremental(adapter, { memberships: [admin] });
+    expect(mockPush).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the previous checkpoint if a later memberships page is invalid', async () => {
+    const adapter = createPermissionsAdapter();
+    await extractPermissions(createPermissionsClient({ memberships: [admin, viewer] }), adapter);
+    const previous = adapter.state.lastEmittedAccessRules;
+    mockPush.mockClear();
+    adapter.state.access_rules = { completed: false, total: 0 };
+    const client = createPermissionsClient({});
+    client.getProjectMembershipsForProject
+      .mockResolvedValueOnce({ data: { data: [], next_page: { offset: 'next' } } })
+      .mockResolvedValueOnce({ data: {} });
+
+    await expect(extractPermissions(client, adapter)).rejects.toThrow('invalid project memberships page');
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(adapter.state.lastEmittedAccessRules).toEqual(previous);
   });
 });
