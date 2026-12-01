@@ -72,6 +72,8 @@ flowchart LR
 
 During data extraction, attachment descriptors follow the owning task, subtask, or comment type's `extract_attachments` flag in the platform extraction scope. The `attachments` repository queues those descriptors for the streaming worker.
 
+When extraction has a lower time bound, a task's story request can be skipped if its own `modified_at` predates the window and it has no eligible in-window file needing owner resolution. Each descendant is evaluated independently.
+
 ## Repository Structure
 
 ```

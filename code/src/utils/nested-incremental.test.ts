@@ -52,6 +52,7 @@ describe('incremental descendant discovery', () => {
     expect(records.get(ItemType.LINKS)).toEqual([{ source_gid: 'intermediate', target_gid: 'leaf', link_type: LinkType.IS_PARENT_OF }]);
     expect(records.get(ItemType.TASKS)?.map((task) => task.gid) ?? []).toEqual(rootTime === within ? ['root'] : []);
     expect(client.getTasks).toHaveBeenCalledWith({});
+    expect(client.getStoriesForTask.mock.calls).toEqual(rootTime === within ? [['root', {}], ['leaf', {}]] : [['leaf', {}]]);
   });
 
   it('emits no repeated records when the entire traversed tree is unchanged', async () => {
@@ -59,6 +60,7 @@ describe('incremental descendant discovery', () => {
     (leaf as AsanaTask).attachments = [{ gid: 'old-file', created_at: before, download_url: 'https://example.com/file' }];
     await extractTasks(client as unknown as AsanaClient, adapter as any);
     expect(client.getSubtasksForTask.mock.calls).toEqual([['root', {}], ['intermediate', {}]]);
+    expect(client.getStoriesForTask).not.toHaveBeenCalled();
     expect([...records.values()].flat()).toEqual([]);
     expect(adapter.mappers.getByExternalId).not.toHaveBeenCalled();
     expect(adapter.state.tasks.lastExtractedTaskIndex).toBe(-1);
@@ -112,18 +114,19 @@ describe('incremental descendant discovery', () => {
     const children = Array.from({ length: 3000 }, (_, index) => ({
       gid: `child-${index}`, created_at: before, modified_at: modifiedAt, num_subtasks: 0,
     }));
+    let pauseOnNextPage = true;
     client.getSubtasksForTask.mockImplementation((_gid: string, { offset }: any = {}) => {
       const start = Number(offset ?? 0);
+      if (start === 200 && pauseOnNextPage) {
+        pauseOnNextPage = false;
+        adapter.isTimeout = true;
+      }
       return Promise.resolve({ data: { data: children.slice(start, start + 100),
         next_page: start + 100 < children.length ? { offset: String(start + 100) } : null } });
     });
-    client.getStoriesForTask.mockImplementation((gid: string) => {
-      if (gid === 'child-149') adapter.isTimeout = true;
-      return Promise.resolve({ data: { data: [], next_page: null } });
-    });
     await extractTasks(client as unknown as AsanaClient, adapter as any);
-    expect(client.getStoriesForTask).toHaveBeenCalledTimes(151);
-    expect(records.get(ItemType.SUBTASKS) ?? []).toHaveLength(modifiedAt === within ? 150 : 0);
+    expect(client.getStoriesForTask).toHaveBeenCalledTimes(modifiedAt === within ? 200 : 0);
+    expect(records.get(ItemType.SUBTASKS) ?? []).toHaveLength(modifiedAt === within ? 200 : 0);
     expect(adapter.state.tasks.completed).toBe(false);
     const saved = JSON.parse(JSON.stringify(adapter.state));
     expect(JSON.stringify(saved).length).toBeLessThan(3000);
@@ -131,7 +134,7 @@ describe('incremental descendant discovery', () => {
     adapter.isTimeout = false;
     client.getStoriesForTask.mockClear();
     await extractTasks(client as unknown as AsanaClient, adapter as any);
-    expect(client.getStoriesForTask).toHaveBeenCalledTimes(2850);
+    expect(client.getStoriesForTask).toHaveBeenCalledTimes(modifiedAt === within ? 2800 : 0);
     const ids = records.get(ItemType.SUBTASKS)?.map((task) => task.gid) ?? [];
     expect(ids).toHaveLength(modifiedAt === within ? 3000 : 0);
     expect(new Set(ids).size).toBe(ids.length);

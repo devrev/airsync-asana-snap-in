@@ -334,6 +334,8 @@ Data extraction (`data-extraction.ts`) uses a **buffer-and-flush** pattern to en
 
 **Time-scoped extraction:** The platform provides `extract_from` and `extract_to` on `adapter.event.payload.event_context`. Tasks use `extract_from` as the Asana API's `modified_since` parameter (lower bound); `extract_to` is applied client-side (upper bound) since Asana has no `modified_before` parameter. Subtasks are filtered by `created_at` and `modified_at` against both bounds. Comments and attachments are filtered by `created_at` against both bounds. The `prepareStateForExtraction` function resets entity progress on incremental syncs; time bounds are read directly from the event (not stored in state).
 
+For bounded extraction, Asana updates a task's `modified_at` when a story is created. The connector skips story requests for tasks whose own valid `modified_at` is before `extract_from`, unless a downloadable in-window attachment needs comment ownership resolved. It still visits subtasks independently so changes to a descendant are discovered through unchanged ancestors.
+
 ## 2.7 Attachments Handling
 
 Attachments are extracted from task properties during data extraction. Each task includes an `attachments` array with `download_url` and `name` (requested via opt_fields). The normalized attachment contains: `id` (GID), `url` (download_url), `file_name` (name), `parent_id`, and `inline` flag.

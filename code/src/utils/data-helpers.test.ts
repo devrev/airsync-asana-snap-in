@@ -1100,19 +1100,54 @@ describe('extractTaskWithSubtasks', () => {
     expect(buffer.links).toHaveLength(0);
   });
 
-  it('should filter comments by extractFrom (lower bound)', async () => {
+  it.each([undefined, 'unknown', '2024-06-01T00:00:00Z', '2024-08-01T00:00:00Z'])(
+    'fetches eligible stories when task modified_at is %s',
+    async (modifiedAt) => {
+      const client = createMockAsanaClient({
+        stories: [
+          { gid: 'c1', type: 'comment', text: 'Old comment', created_at: '2024-01-01T00:00:00Z' },
+          { gid: 'c2', type: 'comment', text: 'New comment', created_at: '2024-06-15T00:00:00Z' },
+        ],
+      });
+      const buffer = createEmptyBuffer();
+
+      await extractTaskWithSubtasks(
+        { gid: 't1', modified_at: modifiedAt }, client, 'proj1', buffer, createMockAdapter(),
+        0, '2024-06-01T00:00:00Z', '2024-07-01T00:00:00Z'
+      );
+
+      expect(client.getStoriesForTask).toHaveBeenCalledWith('t1', {});
+      expect(buffer.comments.map((comment) => comment.gid)).toEqual(['c2']);
+    }
+  );
+
+  it('resolves an in-window attachment to its comment on an older task', async () => {
+    const task = {
+      gid: 't1',
+      created_at: '2024-01-01T00:00:00Z',
+      modified_at: '2024-01-01T00:00:00Z',
+      attachments: [{ gid: 'file', name: 'file.png', created_at: '2024-06-15T00:00:00Z', download_url: 'https://example.com/file.png' }],
+    };
     const client = createMockAsanaClient({
-      stories: [
-        { gid: 'c1', type: 'comment', text: 'Old comment', created_at: '2024-01-01T00:00:00Z' },
-        { gid: 'c2', type: 'comment', text: 'New comment', created_at: '2024-06-15T00:00:00Z' },
-      ],
+      stories: [{
+        gid: 'c1',
+        type: 'comment',
+        text: 'Existing comment',
+        created_at: '2024-01-01T00:00:00Z',
+        attachments: [{ gid: 'file', name: 'file.png' }],
+      }],
     });
     const buffer = createEmptyBuffer();
+    const adapter = createMockAdapter({ attachmentScope: {
+      tasks: { extract: true, extract_attachments: false },
+      comments: { extract: true, extract_attachments: true },
+    } });
 
-    await extractTaskWithSubtasks({ gid: 't1' } as any, client, 'proj1', buffer, createMockAdapter(), 0, '2024-06-01T00:00:00Z');
+    await extractTaskWithSubtasks(task, client, 'proj1', buffer, adapter, 0, '2024-06-01T00:00:00Z');
 
-    expect(buffer.comments).toHaveLength(1);
-    expect(buffer.comments[0].gid).toBe('c2');
+    expect(client.getStoriesForTask).toHaveBeenCalledWith('t1', {});
+    expect(buffer.attachments).toEqual([expect.objectContaining({ gid: 'file', parent_id: 'c1' })]);
+    expect(buffer.comments).toHaveLength(0);
   });
 
   it('should filter comments by extractTo (upper bound)', async () => {

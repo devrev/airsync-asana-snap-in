@@ -380,11 +380,22 @@ async function extractTaskRecord(
   const taskType = depth === 0 ? ItemType.TASKS : ItemType.SUBTASKS;
   const includeTaskAttachments = scope[taskType]?.extract_attachments === true;
   const includeCommentAttachments = scope[ItemType.COMMENTS]?.extract_attachments === true;
-  const includeAttachments = (task.attachments?.length ?? 0) > 0 && (includeTaskAttachments || includeCommentAttachments);
   const includeComments = adapter.shouldExtract(ItemType.COMMENTS);
 
-  // Stories identify comment-owned files in Asana's task-level attachment list.
-  if (includeComments || includeAttachments) {
+  const attachmentsInWindow = includeTaskAttachments || includeCommentAttachments
+    ? (task.attachments ?? []).filter(({ download_url, created_at }) => {
+      if (!download_url) return false;
+      if (extractFrom && !(created_at && created_at >= extractFrom)) return false;
+      if (extractTo && created_at && created_at > extractTo) return false;
+      return true;
+    })
+    : [];
+  // Asana updates the owning task's modified_at when it creates a story.
+  const taskModifiedBeforeWindow = extractFrom && task.modified_at &&
+    Date.parse(task.modified_at) < Date.parse(extractFrom);
+
+  // In-window files can still require stories to resolve their comment owner.
+  if ((includeComments && !taskModifiedBeforeWindow) || attachmentsInWindow.length > 0) {
     const comments = await fetchCommentsForTask(task.gid ?? '', asanaClient);
     const inlineAttachmentGids = extractInlineAttachmentGids(task.html_notes);
 
@@ -416,17 +427,15 @@ async function extractTaskRecord(
       }
     }
 
-    if (includeAttachments) {
-      const attachments = extractAttachmentsFromTask(task, inlineAttachmentGids, attachmentToCommentMap);
+    if (attachmentsInWindow.length > 0) {
+      const attachments = extractAttachmentsFromTask(
+        { ...task, attachments: attachmentsInWindow },
+        inlineAttachmentGids,
+        attachmentToCommentMap
+      );
       const filteredAttachments = attachments.filter((attachment) => {
         const ownedByComment = attachmentToCommentMap.has(attachment.gid ?? '');
-        if (!(ownedByComment ? includeCommentAttachments : includeTaskAttachments) || !attachment.download_url) {
-          return false;
-        }
-        const createdAt = attachment.created_at;
-        if (extractFrom && !(createdAt && createdAt >= extractFrom)) return false;
-        if (extractTo && createdAt && createdAt > extractTo) return false;
-        return true;
+        return ownedByComment ? includeCommentAttachments : includeTaskAttachments;
       });
 
       // Incremental only: an initial sync has no mappings, so every lookup would be missing.
