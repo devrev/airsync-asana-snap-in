@@ -1691,6 +1691,28 @@ describe('extractGroups', () => {
     expect(adapter.state.group_memberships.total).toBe(1);
   });
 
+  it('reapplies memberships when their scope returns after a group upload', async () => {
+    const adapter = createMockAdapter();
+    const client = (name: string) => createMockClient({
+      teamPages: [{ teams: [{ gid: 'team1', name }] }],
+      membershipPages: [{ memberships: [{ user: { gid: 'u1' } }] }],
+    });
+    await extractGroups(client('Engineering'), adapter);
+
+    adapter.shouldExtract.mockImplementation((itemType: string) => itemType !== ItemType.GROUP_MEMBERSHIPS);
+    const renamed = client('Platform');
+    await extractGroups(renamed, adapter);
+    expect(mockGroupPush).toHaveBeenCalledTimes(2);
+    expect(mockMembershipPush).toHaveBeenCalledTimes(1);
+    expect(renamed.getTeamMembershipsForTeam).not.toHaveBeenCalled();
+
+    adapter.shouldExtract.mockReturnValue(true);
+    await extractGroups(client('Platform'), adapter);
+
+    expect(mockGroupPush).toHaveBeenCalledTimes(2);
+    expect(mockMembershipPush).toHaveBeenCalledTimes(2);
+  });
+
   it('should skip teams without GID', async () => {
     const client = createMockClient({
       teamPages: [{ teams: [{ name: 'No GID Team' }] }],

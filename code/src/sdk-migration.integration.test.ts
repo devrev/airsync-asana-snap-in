@@ -7,6 +7,7 @@ import {
   EventType,
   Mappers,
   MockServer,
+  TimeValueType,
 } from '@devrev/airsync-sdk';
 import path from 'path';
 
@@ -573,6 +574,18 @@ describe('SDK v2 migration over HTTP', () => {
     expect(unchanged.callback.event_data.artifacts).toEqual([]);
     expect(unchanged.state?.connectorState.access_rules).toEqual({ completed: true, total: 0 });
     expect(unchanged.state?.connectorState.lastEmittedAccessRules).toEqual(checkpoint);
+
+    setup(unchanged.state, 'u1');
+    const backfillInput = event();
+    backfillInput.payload.event_context.mode = 'INCREMENTAL';
+    backfillInput.payload.event_context.extraction_start_time = {
+      type: TimeValueType.ABSOLUTE_TIME,
+      value: '2024-01-01T00:00:00Z',
+    };
+    const backfill = await runWorker('data-extraction', backfillInput);
+    expect(backfill.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(backfill.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules' }));
+    expect(backfill.state?.connectorState.lastEmittedAccessRules?.fingerprint).toBe(checkpoint?.fingerprint);
 
     setup(unchanged.state, 'u2');
     server.setRoute({ method: 'POST', path: '/file-upload-url', status: 400, body: {} });

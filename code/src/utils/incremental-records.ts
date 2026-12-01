@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ExtractionAdapter, NormalizedItem, SyncMode, TimeValueType } from '@devrev/airsync-sdk';
+import { EventContext, ExtractionAdapter, NormalizedItem, SyncMode, TimeValueType } from '@devrev/airsync-sdk';
 
 import { ItemType } from '@asana/constants';
 
@@ -15,6 +15,14 @@ export type WorkspaceRecordCheckpoints = Partial<Record<WorkspaceRecordType, {
 
 const MAX_RECORDS_PER_TYPE = 1_024;
 const HOUR_MS = 60 * 60 * 1000;
+
+/** Initial syncs and runs with explicit time bounds send every selected record. */
+export function isOrdinaryIncrementalSync(context: EventContext): boolean {
+  const { mode, extraction_start_time, extraction_end_time } = context;
+  return mode === SyncMode.INCREMENTAL &&
+    (!extraction_start_time || extraction_start_time.type === TimeValueType.WORKERS_NEWEST) &&
+    (!extraction_end_time || extraction_end_time.type === TimeValueType.CURRENT_TIME);
+}
 
 export function refreshIntervalMs(syncUnitId: string): number {
   const offset = createHash('sha256').update(syncUnitId).digest().readUInt32BE();
@@ -38,7 +46,7 @@ function digest(value: string): string {
   return createHash('sha256').update(value).digest().subarray(0, 16).toString('base64url');
 }
 
-/** Ensure a record that reappears after an observed empty membership is sent again. */
+/** Clear a checkpoint so the next selected scan can send a fresh copy. */
 export function forgetWorkspaceRecord(state: ExtractorState, itemType: WorkspaceRecordType, id: string): void {
   const cache = state.workspaceRecordCheckpoints?.[itemType];
   const key = digest(id);
@@ -51,18 +59,14 @@ export function forgetWorkspaceRecord(state: ExtractorState, itemType: Workspace
 export async function pushWorkspaceRecords(
   adapter: ExtractionAdapter<ExtractorState>,
   itemType: WorkspaceRecordType,
-  records: NormalizedItem[],
-  force = false
+  records: NormalizedItem[]
 ): Promise<number> {
   if (!records.length) return 0;
 
-  const { mode, sync_unit_id, extraction_start_time, extraction_end_time } = adapter.event.payload.event_context;
-  // Explicit backfills and initial syncs still emit the full requested set.
-  const incremental = mode === SyncMode.INCREMENTAL &&
-    (!extraction_start_time || extraction_start_time.type === TimeValueType.WORKERS_NEWEST) &&
-    (!extraction_end_time || extraction_end_time.type === TimeValueType.CURRENT_TIME);
+  const context = adapter.event.payload.event_context;
+  const incremental = isOrdinaryIncrementalSync(context);
   const now = Date.now();
-  const interval = refreshIntervalMs(sync_unit_id);
+  const interval = refreshIntervalMs(context.sync_unit_id);
   const caches = adapter.state.workspaceRecordCheckpoints ??= {};
   const cache = caches[itemType] ??= { entries: {}, count: 0 };
   const pending = new Map<string, RecordCheckpoint>();
@@ -75,7 +79,7 @@ export async function pushWorkspaceRecords(
     const fingerprint = digest(JSON.stringify([record.id, record.data]));
     const last = pending.get(key) ?? cache.entries[key];
     const age = last ? now - last[1] : Infinity;
-    if (!force && incremental && last?.[0] === fingerprint && age >= 0 && age < interval) continue;
+    if (incremental && last?.[0] === fingerprint && age >= 0 && age < interval) continue;
 
     changed.push(record);
     if (!last && count >= MAX_RECORDS_PER_TYPE) continue;

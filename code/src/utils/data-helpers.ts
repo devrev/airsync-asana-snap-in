@@ -187,18 +187,16 @@ export async function extractGroups(
 
       const groupsEmitted = await pushWorkspaceRecords(adapter, ItemType.GROUPS, [groupItem]);
       adapter.state.groups.total += groupsEmitted;
+      const membershipItem = normalizeAsanaGroupMembership(team.gid, [...new Set(teamUserGids)].sort());
+
       // The loader may recreate a missing DevRev group when it processes this row.
-      // Reapply its dependents so they resolve against the new target.
+      // Invalidate dependents even when their record types are out of scope.
       if (groupsEmitted) delete adapter.state.lastEmittedAccessRules;
-      if (includeMemberships) {
-        const groupMembershipItem = normalizeAsanaGroupMembership(team.gid, [...new Set(teamUserGids)].sort());
-        if (teamUserGids.length > 0) {
-          adapter.state.group_memberships.total += await pushWorkspaceRecords(
-            adapter, ItemType.GROUP_MEMBERSHIPS, [groupMembershipItem], groupsEmitted > 0);
-        } else {
-          // The add-only loader has no work for an empty list. Re-emit if members reappear.
-          forgetWorkspaceRecord(adapter.state, ItemType.GROUP_MEMBERSHIPS, groupMembershipItem.id);
-        }
+      if (groupsEmitted || (includeMemberships && !teamUserGids.length)) {
+        forgetWorkspaceRecord(adapter.state, ItemType.GROUP_MEMBERSHIPS, membershipItem.id);
+      }
+      if (teamUserGids.length) {
+        adapter.state.group_memberships.total += await pushWorkspaceRecords(adapter, ItemType.GROUP_MEMBERSHIPS, [membershipItem]);
       }
       adapter.state.groups.lastExtractedTeamIndex = index;
     }

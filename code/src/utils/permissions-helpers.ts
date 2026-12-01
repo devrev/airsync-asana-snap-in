@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { ExtractionAdapter, SyncMode } from '@devrev/airsync-sdk';
+import { ExtractionAdapter } from '@devrev/airsync-sdk';
 
 import { AsanaClient } from '@asana/api-client';
 import { AccessLevel, ItemType } from '@asana/constants';
 import { normalizeAsanaAccessRule } from '@asana/data-normalization';
 import type { AsanaAccessRulePrivilege, ListResponse, PaginatedRequest } from '@asana/types';
-import { refreshIntervalMs } from '@utils/incremental-records';
+import { isOrdinaryIncrementalSync, refreshIntervalMs } from '@utils/incremental-records';
 
 import type { ExtractorState } from '../functions/extraction/index';
 
@@ -179,14 +179,14 @@ export async function extractPermissions(
     // Omission cannot clear previous grants. If grants reappear, send a fresh snapshot.
     delete adapter.state.lastEmittedAccessRules;
   } else {
-    const { mode, sync_unit_id: syncUnitId } = adapter.event.payload.event_context;
+    const context = adapter.event.payload.event_context;
     const fingerprint = createHash('sha256')
       .update(JSON.stringify(rules.map(({ id, data }) => ({ id, data }))))
       .digest('hex');
     const now = Date.now();
     const age = previous ? now - previous.emittedAtMs : Infinity;
-    const skip = mode === SyncMode.INCREMENTAL && previous?.fingerprint === fingerprint &&
-      age >= 0 && age < refreshIntervalMs(syncUnitId);
+    const skip = isOrdinaryIncrementalSync(context) && previous?.fingerprint === fingerprint &&
+      age >= 0 && age < refreshIntervalMs(context.sync_unit_id);
 
     if (skip) {
       console.log('Asana access rules are unchanged and not due for refresh.');

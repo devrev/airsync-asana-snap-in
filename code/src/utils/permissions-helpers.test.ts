@@ -1,4 +1,4 @@
-import { SyncMode } from '@devrev/airsync-sdk';
+import { SyncMode, TimeValueType } from '@devrev/airsync-sdk';
 
 import { extractPermissions } from './permissions-helpers';
 
@@ -267,6 +267,20 @@ describe('extractPermissions', () => {
     await nextIncremental(adapter, { memberships: [viewer, admin] });
     expect(mockPush.mock.calls[0][0]).toHaveLength(2);
     expect(adapter.state.lastEmittedAccessRules).toEqual({ fingerprint: first.fingerprint, emittedAtMs: Date.now() });
+  });
+
+  it('resends an unchanged policy for an explicit backfill', async () => {
+    const adapter = createPermissionsAdapter();
+    await extractPermissions(createPermissionsClient({ memberships: [admin] }), adapter);
+    adapter.event.payload.event_context.extraction_start_time = {
+      type: TimeValueType.ABSOLUTE_TIME,
+      value: '2024-01-01T00:00:00Z',
+    };
+
+    await nextIncremental(adapter, { memberships: [admin] });
+
+    expect(mockPush).toHaveBeenCalledTimes(1);
+    expect(adapter.state.access_rules.total).toBe(1);
   });
 
   it('sends the complete remaining policy set immediately when the project becomes private', async () => {
