@@ -22,7 +22,7 @@ type SavedState = {
 
 type Callback = {
   event_type: string;
-  event_data: { delay?: number; error?: { message: string }; reports?: unknown[] };
+  event_data: { artifacts?: unknown[]; delay?: number; error?: { message: string }; reports?: unknown[] };
 };
 
 const bootstrap = `
@@ -461,6 +461,42 @@ describe('SDK v2 migration over HTTP', () => {
     const { callback, state } = await runWorker('metadata-extraction', event(EventType.StartExtractingMetadata));
     expect(callback.event_type).toBe('METADATA_EXTRACTION_DONE');
     expect(state?.connectorState.taskFieldIds).toContain('12345');
+  });
+
+  it('exports access rules on continuation after project memberships are rate limited', async () => {
+    const tasksPath = '/api/1.0/projects/project/tasks';
+    const membershipsPath = '/api/1.0/memberships';
+    const setup = (state: unknown) => {
+      server.setRoute({ method: 'GET', path: '/api/1.0/projects/project', status: 200,
+        body: { data: { gid: 'project', privacy_setting: 'private' } } });
+      server.setRoute({ method: 'GET', path: '/worker_data_url.get', status: 200, body: {
+        state: JSON.stringify(state), objects: JSON.stringify({ tasks: { extract: true }, access_rules: { extract: true } }),
+      } });
+      server.setRoute({ method: 'GET', path: tasksPath, status: 200, body: { data: [] } });
+    };
+    setup({ ...structuredClone(initialState), snapInVersionId: 'test_snap_in_version_id' });
+    server.setRoute({ method: 'GET', path: membershipsPath, status: 429,
+      headers: { 'Retry-After': '10' }, body: { errors: [] } });
+    const input = event();
+    input.payload.event_context.mode = 'INCREMENTAL';
+    const delayed = await runWorker('data-extraction', input);
+    expect(delayed.callback.event_type).toBe('DATA_EXTRACTION_DELAYED');
+    expect(delayed.callback.event_data.delay).toBe(10);
+    expect(delayed.state?.connectorState.tasks.completed).toBe(true);
+    expect(delayed.state?.connectorState.access_rules).toEqual({ completed: false, total: 0 });
+
+    server.resetRoutes();
+    setup(delayed.state);
+    server.setRoute({ method: 'GET', path: membershipsPath, status: 200, body: { data: [
+      { member: { gid: 'u1', resource_type: 'user' }, access_level: 'viewer' },
+    ] } });
+    input.payload.event_type = EventType.ContinueExtractingData;
+    const resumed = await runWorker('data-extraction', input);
+    expect(resumed.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(resumed.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules', item_count: 1 }));
+    expect(resumed.state?.connectorState.access_rules).toEqual({ completed: true, total: 1 });
+    expect(server.getRequestCount('GET', tasksPath)).toBe(0);
+    expect(server.getRequestCount('GET', membershipsPath)).toBe(1);
   });
 
   it('resumes group extraction through the real SDK after a membership rate limit', async () => {

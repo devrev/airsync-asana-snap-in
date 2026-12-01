@@ -192,6 +192,8 @@ Group memberships are forward-only.
 
 Access rules are derived from Asana project memberships. Each distinct access level (`admin`, `editor`, `commenter`, `viewer`) produces a separate access rule record. Commenter access is split into two rules: one for tasks/subtasks (read-only) and one for comments (create + read). For `public_to_workspace` projects, all workspace users are added as viewers.
 
+Access rules have their own extraction step after tasks, scope check, and completion state. If permission extraction is interrupted or rate-limited, a continuation retries it even when task extraction has already completed. Policies remain full snapshots on each run.
+
 ## 2.3 Endpoints
 
 ### 2.3.1 Extraction Endpoints (Asana -> DevRev)

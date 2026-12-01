@@ -66,7 +66,12 @@ const repos: RepoInterface[] = [
 ];
 
 export interface ItemTypeToExtract {
-  name: typeof ItemType.USERS | typeof ItemType.TAGS | typeof ItemType.GROUPS | typeof ItemType.TASKS;
+  name:
+    | typeof ItemType.USERS
+    | typeof ItemType.TAGS
+    | typeof ItemType.GROUPS
+    | typeof ItemType.TASKS
+    | typeof ItemType.ACCESS_RULES;
   extractFunction: (asanaClient: AsanaClient, adapter: ExtractionAdapter<ExtractorState>) => Promise<void>;
 }
 
@@ -86,6 +91,10 @@ const itemTypesToExtract: ItemTypeToExtract[] = [
   {
     name: ItemType.TASKS,
     extractFunction: extractTasks,
+  },
+  {
+    name: ItemType.ACCESS_RULES,
+    extractFunction: extractPermissions,
   },
 ];
 
@@ -132,12 +141,6 @@ processExtractionTask<ExtractorState>({
             console.log(
               `Extracted ${adapter.state.attachments.total} attachments, ${adapter.state.comments.total} comments, ${adapter.state.subtasks.total} subtasks, and ${adapter.state.links.total} links.`
             );
-
-            if (adapter.shouldExtract(ItemType.ACCESS_RULES)) {
-              await extractPermissions(asanaClient, adapter);
-            } else {
-              console.log('Skipping permissions extraction as access_rules is not in the extraction scope.');
-            }
           }
         } catch (error) {
           const { delay, error: extractionError } = handleExtractionError(error);
