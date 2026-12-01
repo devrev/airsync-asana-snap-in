@@ -4,7 +4,7 @@
 
 DevRev AirSync connector for Asana. Supports bidirectional synchronization: extraction (Asana → DevRev) of tasks, subtasks, users, tags, comments, attachments, links, groups (teams), group memberships, and access rules (project permissions), and loading (DevRev → Asana) of tasks, subtasks, comments, links, and attachments. Supports initial, incremental, and time-scoped syncs.
 
-Runs as a **snap-in** (plug-in) on AWS Lambda using `@devrev/airsync-sdk` 2.3.0-beta.0. Each sync operates on an **Asana Project** as its sync unit, selected by the user from their workspace.
+Runs as a **snap-in** (plug-in) on AWS Lambda using `@devrev/airsync-sdk` 2.3.0. Each sync operates on an **Asana Project** as its sync unit, selected by the user from their workspace.
 
 ## Key Concepts
 
@@ -239,7 +239,7 @@ All commands run from the `code/` directory unless otherwise noted.
 
 ### Dependency security
 
-Run `snyk test --dev` for the complete dependency tree and `snyk test` for production dependencies. The lockfile pins patched Handlebars and qs releases. A scoped `get-uri` override selects `basic-ftp` 6.2.1+ to fix its FTP response parsing ReDoS; FTP download and cache compatibility were verified against a local server. Keep the override until `get-uri` accepts a patched release itself.
+Run `snyk test --dev` for the complete dependency tree and `snyk test` for production dependencies. The lockfile pins patched Handlebars, qs, and cross-spawn releases. npm overrides select patched glob and minimatch releases for development tools whose declared ranges still resolve to affected versions. The scoped `get-uri` override selects `basic-ftp` 6.2.4 or newer. Remove these overrides when the parent packages resolve patched versions themselves.
 
 ### Path Aliases
 

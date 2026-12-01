@@ -37,7 +37,7 @@
     "@types/yargs": "^17.0.24",
     "body-parser": "^1.20.6",
     "dotenv": "^16.0.3",
-    "eslint": "10.11.0",
+    "eslint": "10.16.0",
     "eslint-config-prettier": "^9.0.0",
     "eslint-plugin-simple-import-sort": "^12.0.0",
     "express": "^4.22.2",
@@ -56,17 +56,19 @@
     "yargs": "^17.6.2"
   },
   "dependencies": {
-    "@devrev/airsync-sdk": "2.3.0-beta.0",
-    "axios": "1.20.0",
+    "@devrev/airsync-sdk": "2.3.0",
+    "axios": "1.21.1",
     "axios-retry": "4.5.0",
     "form-data": "4.0.6",
     "protobufjs": "7.6.6"
   },
   "overrides": {
     "follow-redirects": "1.16.2",
+    "glob": "14.0.7",
+    "minimatch": "11.0.10",
     "shell-quote": "^1.11.0",
     "get-uri": {
-      "basic-ftp": "^6.2.1"
+      "basic-ftp": "^6.2.4"
     }
   },
   "engines": {
