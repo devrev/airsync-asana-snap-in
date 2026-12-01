@@ -5,6 +5,7 @@ import { AsanaClient } from '@asana/api-client';
 import { AccessLevel, ItemType } from '@asana/constants';
 import { normalizeAsanaAccessRule } from '@asana/data-normalization';
 import type { AsanaAccessRulePrivilege, ListResponse, PaginatedRequest } from '@asana/types';
+import { refreshIntervalMs } from '@utils/incremental-records';
 
 import type { ExtractorState } from '../functions/extraction/index';
 
@@ -14,14 +15,6 @@ const ACCESS_LEVEL_PRIVILEGES: Record<string, AsanaAccessRulePrivilege[]> = {
   [AccessLevel.COMMENTER]: ['read'],
   [AccessLevel.VIEWER]: ['read'],
 };
-
-const HOUR_MS = 60 * 60 * 1000;
-
-/** Spread refreshes predictably across sync units without delaying them past 24 hours. */
-function refreshIntervalMs(syncUnitId: string): number {
-  const offset = createHash('sha256').update(syncUnitId).digest().readUInt32BE();
-  return 20 * HOUR_MS + (offset % (4 * HOUR_MS));
-}
 
 /** Return a complete listing, or defer the entire snapshot on timeout. */
 async function fetchPermissionPages<T>(

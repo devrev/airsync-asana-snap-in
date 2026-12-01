@@ -1,4 +1,4 @@
-import { AirSyncErrorCode } from '@devrev/airsync-sdk';
+import { AirSyncErrorCode, SyncMode } from '@devrev/airsync-sdk';
 
 import { ItemType } from '@asana/constants';
 import { normalizeAsanaComment, normalizeAsanaTask } from '@asana/data-normalization';
@@ -33,6 +33,7 @@ describe('production error regressions', () => {
     const memberships = jest.fn();
     const adapter = {
       isTimeout: false, shouldExtract: () => true,
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit' } } },
       state: { groups: { offset: '', total: 0 }, group_memberships: { total: 0 } },
       getRepo: (type: string) => ({ push: type === ItemType.GROUPS ? groups : memberships }),
     } as any;
@@ -60,10 +61,9 @@ describe('production error regressions', () => {
   });
 
   it('resumes completed teams after a soft timeout', async () => {
-    const { adapter, client, groups } = groupFixture();
-    client.getTeamMembershipsForTeam.mockImplementationOnce(async () => {
+    const { adapter, client, groups, memberships } = groupFixture();
+    memberships.mockImplementationOnce(() => {
       adapter.isTimeout = true;
-      return page([{ user: { gid: 'u1' } }]);
     });
     await extractGroups(client, adapter);
     adapter.isTimeout = false;

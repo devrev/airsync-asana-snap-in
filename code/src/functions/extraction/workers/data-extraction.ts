@@ -7,9 +7,7 @@ import {
   normalizeAsanaComment,
   normalizeAsanaLink,
   normalizeAsanaSubtask,
-  normalizeAsanaTag,
   normalizeAsanaTask,
-  normalizeAsanaUser,
 } from '@asana/data-normalization';
 import type { AsanaLink } from '@asana/types';
 import { ProjectAccessGuard } from '@utils/asana-errors';
@@ -28,11 +26,9 @@ import type { ExtractorState } from '../index';
 const repos: RepoInterface[] = [
   {
     itemType: ItemType.USERS,
-    normalize: normalizeAsanaUser,
   },
   {
     itemType: ItemType.TAGS,
-    normalize: normalizeAsanaTag,
   },
   {
     itemType: ItemType.TASKS,

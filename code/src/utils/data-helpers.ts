@@ -6,6 +6,8 @@ import { ItemType, LinkType, MAX_SUBTASK_DEPTH, StoryType } from '@asana/constan
 import {
   normalizeAsanaGroup,
   normalizeAsanaGroupMembership,
+  normalizeAsanaTag,
+  normalizeAsanaUser,
 } from '@asana/data-normalization';
 import type { AsanaAttachment, AsanaLink, AsanaStory, AsanaTask } from '@asana/types';
 import { describeAsanaError } from '@utils/asana-errors';
@@ -15,6 +17,7 @@ import {
   extractInlineAttachmentGids,
   stripAssetUrlsFromText,
 } from '@utils/attachment-helpers';
+import { forgetWorkspaceRecord, pruneWorkspaceRecordCheckpoints, pushWorkspaceRecords } from '@utils/incremental-records';
 import { serializeError } from '@utils/serialize-error';
 
 import { ExtractorState, initialState, TaskTraversalFrame } from '../functions/extraction/index';
@@ -39,6 +42,7 @@ export function prepareStateForExtraction(adapter: ExtractionAdapter<ExtractorSt
   }
 
   const { extract_from, extract_to, mode } = adapter.event.payload.event_context;
+  pruneWorkspaceRecordCheckpoints(adapter.state);
 
   if (mode === SyncMode.INCREMENTAL) {
     adapter.state.users = { ...initialState.users };
@@ -109,10 +113,7 @@ export async function extractUsers(asanaClient: AsanaClient, adapter: Extraction
     );
 
     const users = response.data?.data || [];
-    if (users.length > 0) {
-      await adapter.getRepo(ItemType.USERS)?.push(users);
-      adapter.state.users.total += users.length;
-    }
+    adapter.state.users.total += await pushWorkspaceRecords(adapter, ItemType.USERS, users.map(normalizeAsanaUser));
 
     offset = response.data?.next_page?.offset || '';
     adapter.state.users.offset = offset;
@@ -135,8 +136,7 @@ export async function extractTags(asanaClient: AsanaClient, adapter: ExtractionA
       () => (adapter.state.tags.offset = '')
     );
     const tags = response.data?.data || [];
-    await adapter.getRepo(ItemType.TAGS)?.push(tags);
-    adapter.state.tags.total += tags.length;
+    adapter.state.tags.total += await pushWorkspaceRecords(adapter, ItemType.TAGS, tags.map(normalizeAsanaTag));
     adapter.state.tags.offset = response.data?.next_page?.offset || '';
 
   } while (adapter.state.tags.offset);
@@ -180,15 +180,25 @@ export async function extractGroups(
       }
 
       const groupItem = normalizeAsanaGroup(team.gid, team.name ?? `Team ${team.gid}`, (team as unknown as { description?: string }).description);
-      const teamUserGids = adapter.shouldExtract(ItemType.GROUP_MEMBERSHIPS)
-        ? await fetchTeamMemberUserGids(team.gid, asanaClient) : [];
+      const includeMemberships = adapter.shouldExtract(ItemType.GROUP_MEMBERSHIPS);
+      const teamUserGids = includeMemberships
+        ? await fetchTeamMemberUserGids(team.gid, asanaClient, () => adapter.isTimeout) : [];
+      if (!teamUserGids) return;
 
-      await adapter.getRepo(ItemType.GROUPS)?.push([groupItem]);
-      adapter.state.groups.total += 1;
-      if (teamUserGids.length > 0) {
-        const groupMembershipItem = normalizeAsanaGroupMembership(team.gid, teamUserGids);
-        await adapter.getRepo(ItemType.GROUP_MEMBERSHIPS)?.push([groupMembershipItem]);
-        adapter.state.group_memberships.total += 1;
+      const groupsEmitted = await pushWorkspaceRecords(adapter, ItemType.GROUPS, [groupItem]);
+      adapter.state.groups.total += groupsEmitted;
+      // The loader may recreate a missing DevRev group when it processes this row.
+      // Reapply its dependents so they resolve against the new target.
+      if (groupsEmitted) delete adapter.state.lastEmittedAccessRules;
+      if (includeMemberships) {
+        const groupMembershipItem = normalizeAsanaGroupMembership(team.gid, [...new Set(teamUserGids)].sort());
+        if (teamUserGids.length > 0) {
+          adapter.state.group_memberships.total += await pushWorkspaceRecords(
+            adapter, ItemType.GROUP_MEMBERSHIPS, [groupMembershipItem], groupsEmitted > 0);
+        } else {
+          // The add-only loader has no work for an empty list. Re-emit if members reappear.
+          forgetWorkspaceRecord(adapter.state, ItemType.GROUP_MEMBERSHIPS, groupMembershipItem.id);
+        }
       }
       adapter.state.groups.lastExtractedTeamIndex = index;
     }
@@ -209,21 +219,32 @@ export async function extractGroups(
  * Fetch all team memberships for a given team with pagination.
  * Returns the list of user GIDs in the team.
  */
-export async function fetchTeamMemberUserGids(teamGid: string, asanaClient: AsanaClient): Promise<string[]> {
+export async function fetchTeamMemberUserGids(
+  teamGid: string,
+  asanaClient: AsanaClient,
+  isTimeout: () => boolean = () => false
+): Promise<string[] | undefined> {
   const userGids: string[] = [];
   let offset = '';
 
   do {
+    if (isTimeout()) return;
     const response = await asanaClient.getTeamMembershipsForTeam(teamGid, {
       ...(offset ? { offset } : {}),
     });
-    const page = response.data?.data || [];
+    if (isTimeout()) return;
+    const page = response.data?.data;
+    if (!Array.isArray(page)) throw new Error('Asana returned an invalid team memberships page.');
     for (const membership of page) {
       if (membership.user?.gid) {
         userGids.push(membership.user.gid);
       }
     }
-    offset = response.data?.next_page?.offset || '';
+    const nextPage = response.data?.next_page;
+    if (nextPage != null && (typeof nextPage.offset !== 'string' || !nextPage.offset)) {
+      throw new Error('Asana returned an invalid team membership pagination offset.');
+    }
+    offset = nextPage?.offset ?? '';
   } while (offset);
 
   return userGids;

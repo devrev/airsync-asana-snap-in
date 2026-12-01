@@ -541,6 +541,61 @@ describe('SDK v2 migration over HTTP', () => {
     expect(retry.state?.connectorState.lastEmittedAccessRules?.fingerprint).not.toBe(checkpoint?.fingerprint);
   });
 
+  it('exports only changed workspace records on repeated incremental runs', async () => {
+    const setup = (state: unknown, stage: 'baseline' | 'unchanged' | 'changed' | 'group-changed') => {
+      server.resetRoutes();
+      const changed = stage === 'changed' || stage === 'group-changed';
+      const routes = [
+        ['/api/1.0/projects/project', { gid: 'project' }],
+        [usersPath, [{ gid: 'u1', name: changed ? 'Renamed' : 'Original' }, { gid: 'u2', name: 'Another' }]],
+        ['/api/1.0/workspaces/workspace/tags', [{ gid: 'tag1', name: changed ? 'Fixed' : 'Review' }]],
+        ['/api/1.0/workspaces/workspace/teams', [{ gid: 'team1', name: stage === 'group-changed' ? 'Platform' : 'Engineering' }]],
+        ['/api/1.0/teams/team1/team_memberships', (stage === 'baseline' ? ['u1', 'u2'] : ['u2', 'u1', 'u1'])
+          .concat(changed ? ['u3'] : []).map((gid) => ({ user: { gid } }))],
+      ] as const;
+      for (const [path, data] of routes) server.setRoute({ method: 'GET', path, status: 200, body: { data } });
+      server.setRoute({ method: 'GET', path: '/worker_data_url.get', status: 200, body: {
+        state: JSON.stringify(state),
+        objects: JSON.stringify(Object.fromEntries(['users', 'tags', 'groups', 'group_memberships']
+          .map((type) => [type, { extract: true }]))),
+      } });
+    };
+    const input = event();
+    input.payload.event_context.mode = 'INCREMENTAL';
+    const types = (callback: Callback) => (callback.event_data.artifacts as { item_type: string; item_count: number }[])
+      .map(({ item_type, item_count }) => `${item_type}:${item_count}`).sort();
+
+    setup({ ...structuredClone(initialState), snapInVersionId: 'test_snap_in_version_id' }, 'baseline');
+    const first = await runWorker('data-extraction', input);
+    expect(first.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(types(first.callback)).toEqual(['group_memberships:1', 'groups:1', 'tags:1', 'users:2']);
+
+    setup(first.state, 'unchanged');
+    const unchanged = await runWorker('data-extraction', input);
+    expect(unchanged.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(types(unchanged.callback)).toEqual([]);
+    expect(server.getRequestCount('GET', '/api/1.0/teams/team1/team_memberships')).toBe(1);
+
+    setup(unchanged.state, 'changed');
+    server.setRoute({ method: 'POST', path: '/file-upload-url', status: 400, body: {} });
+    const failed = await runWorker('data-extraction', input);
+    expect(failed.callback.event_type).toBe('DATA_EXTRACTION_ERROR');
+    expect(failed.state).toBeUndefined();
+
+    setup(unchanged.state, 'changed');
+    const changed = await runWorker('data-extraction', input);
+    expect(changed.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(types(changed.callback)).toEqual(['group_memberships:1', 'tags:1', 'users:1']);
+
+    expect(changed.state).toBeDefined();
+    changed.state!.connectorState.lastEmittedAccessRules = { fingerprint: 'prior-rules', emittedAtMs: Date.now() };
+    setup(changed.state, 'group-changed');
+    const groupChanged = await runWorker('data-extraction', input);
+    expect(groupChanged.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(types(groupChanged.callback)).toEqual(['group_memberships:1', 'groups:1']);
+    expect(groupChanged.state?.connectorState.lastEmittedAccessRules).toBeUndefined();
+  });
+
   it('resumes group extraction through the real SDK after a membership rate limit', async () => {
     const teamPath = '/api/1.0/workspaces/workspace/teams';
     const memberPath = (id: string) => `/api/1.0/teams/${id}/team_memberships`;

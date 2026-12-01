@@ -1165,6 +1165,7 @@ describe('extractUsers', () => {
   function createMockAdapter(overrides?: { isTimeout?: boolean; offset?: string; total?: number }) {
     return {
       isTimeout: overrides?.isTimeout ?? false,
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit' } } },
       state: {
         users: {
           completed: false,
@@ -1218,8 +1219,8 @@ describe('extractUsers', () => {
     expect(client.getUsersForWorkspace).toHaveBeenCalledTimes(1);
     expect(mockPush).toHaveBeenCalledTimes(1);
     expect(mockPush).toHaveBeenCalledWith([
-      { gid: 'u1', name: 'Alice', email: 'alice@example.com' },
-      { gid: 'u2', name: 'Bob', email: 'bob@example.com' },
+      expect.objectContaining({ id: 'u1', data: { display_name: 'Alice', full_name: 'Alice', email: 'alice@example.com' } }),
+      expect.objectContaining({ id: 'u2', data: { display_name: 'Bob', full_name: 'Bob', email: 'bob@example.com' } }),
     ]);
     expect(adapter.state.users.total).toBe(2);
   });
@@ -1329,7 +1330,7 @@ describe('extractUsers', () => {
     await extractUsers(client, adapter);
 
     expect(adapter.getRepo).toHaveBeenCalledWith(ItemType.USERS);
-    expect(mockPush).toHaveBeenCalledWith([{ gid: 'u1', name: 'Alice', email: 'alice@example.com' }]);
+    expect(mockPush).toHaveBeenCalledWith([expect.objectContaining({ id: 'u1' })]);
   });
 });
 
@@ -1339,6 +1340,7 @@ describe('extractTags', () => {
   function createMockAdapter(overrides?: { isTimeout?: boolean; offset?: string; total?: number }) {
     return {
       isTimeout: overrides?.isTimeout ?? false,
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit' } } },
       state: {
         tags: {
           completed: false,
@@ -1562,6 +1564,7 @@ describe('extractGroups', () => {
     return {
       isTimeout: overrides?.isTimeout ?? false,
       shouldExtract: jest.fn().mockReturnValue(true),
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit' } } },
       state: {
         groups: { completed: false, offset: '', total: 0 },
         group_memberships: { completed: false, total: 0 },
@@ -1669,19 +1672,30 @@ describe('extractGroups', () => {
       teamPages: [{ teams: [{ gid: 'team1', name: 'Team 1' }, { gid: 'team2', name: 'Team 2' }] }],
       membershipPages: [{ memberships: [{ user: { gid: 'u1' } }] }],
     });
-    let callCount = 0;
     const adapter = createMockAdapter();
-    Object.defineProperty(adapter, 'isTimeout', {
-      get: () => {
-        callCount++;
-        // First check (outer loop): false, Second check (inner loop after first team): true
-        return callCount > 2;
-      },
+    mockMembershipPush.mockImplementationOnce(() => {
+      adapter.isTimeout = true;
     });
 
     await extractGroups(client, adapter);
 
     expect(adapter.state.groups.total).toBe(1);
+  });
+
+  it('leaves the team pending if a soft timeout interrupts its membership scan', async () => {
+    const adapter = createMockAdapter();
+    const client = createMockClient({ teamPages: [{ teams: [{ gid: 'team1' }] }] });
+    client.getTeamMembershipsForTeam.mockImplementationOnce(async () => {
+      adapter.isTimeout = true;
+      return { data: { data: [{ user: { gid: 'u1' } }], next_page: { offset: 'next' } } };
+    });
+
+    await extractGroups(client, adapter);
+
+    expect(client.getTeamMembershipsForTeam).toHaveBeenCalledTimes(1);
+    expect(mockGroupPush).not.toHaveBeenCalled();
+    expect(mockMembershipPush).not.toHaveBeenCalled();
+    expect(adapter.state.groups.lastExtractedTeamIndex).toBeUndefined();
   });
 
   it('should use fallback name for team without a name', async () => {
@@ -2066,6 +2080,7 @@ describe('expired pagination token recovery', () => {
     const getUsersForWorkspace = listMock('stale', { '': page([{ gid: 'u1' }]) });
     const adapter = {
       isTimeout: false,
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit' } } },
       state: { users: { completed: false, offset: 'stale', total: 0 } },
       getRepo: jest.fn().mockReturnValue({ push: mockPush }),
     } as any;
@@ -2073,7 +2088,7 @@ describe('expired pagination token recovery', () => {
     await extractUsers({ getUsersForWorkspace } as any, adapter);
 
     expect(getUsersForWorkspace).toHaveBeenCalledTimes(2);
-    expect(mockPush).toHaveBeenCalledWith([{ gid: 'u1' }]);
+    expect(mockPush).toHaveBeenCalledWith([expect.objectContaining({ id: 'u1' })]);
     expect(adapter.state.users.offset).toBe('');
   });
 
@@ -2081,6 +2096,7 @@ describe('expired pagination token recovery', () => {
     const getTagsForWorkspace = listMock('stale', { '': page([{ gid: 'tag1' }]) });
     const adapter = {
       isTimeout: false,
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit' } } },
       state: { tags: { completed: false, offset: 'stale', total: 0 } },
       getRepo: jest.fn().mockReturnValue({ push: mockPush }),
     } as any;
@@ -2088,7 +2104,7 @@ describe('expired pagination token recovery', () => {
     await extractTags({ getTagsForWorkspace } as any, adapter);
 
     expect(getTagsForWorkspace).toHaveBeenCalledTimes(2);
-    expect(mockPush).toHaveBeenCalledWith([{ gid: 'tag1' }]);
+    expect(mockPush).toHaveBeenCalledWith([expect.objectContaining({ id: 'tag1' })]);
     expect(adapter.state.tags.offset).toBe('');
   });
 
@@ -2096,6 +2112,7 @@ describe('expired pagination token recovery', () => {
     const getTeamsForWorkspace = listMock('stale', { '': page([{ gid: 'team1', name: 'Team 1' }]) });
     const adapter = {
       isTimeout: false,
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit' } } },
       shouldExtract: jest.fn().mockReturnValue(false),
       state: {
         groups: { completed: false, offset: 'stale', total: 0 },

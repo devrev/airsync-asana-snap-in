@@ -166,6 +166,7 @@ airsync-asana-snap-in/
 | `code/src/utils/field-extraction-helpers.ts` | Pure data transformation: `toTimestamp`, `toDateOnly`, `extractCustomFields`, `extractSectionFromMemberships` |
 | `code/src/utils/attachment-helpers.ts` | Attachment text parsing: `extractInlineAttachmentGids`, `extractAttachmentGidFromCommentText`, `stripAssetUrlsFromText`, `extractAttachmentsFromTask` |
 | `code/src/utils/permissions-helpers.ts` | `extractPermissions` — fetches project memberships and produces access rule records per access level |
+| `code/src/utils/incremental-records.ts` | Upload filtering and bounded per-record checkpoints for users, tags, groups and group memberships |
 | `code/src/utils/metadata-helpers.ts` | Metadata enrichment: custom field type mapping, section fetching, stage diagram building |
 | `code/src/utils/external-sync-units-helpers.ts` | Project listing and ESU construction with task counts |
 | `code/src/utils/rich-text-helpers.ts` | Bidirectional rich text conversion: `parseAsanaRichText` (Asana HTML → AirSync rich text for extraction), `serializeToAsanaHtml` and `serializeToPlainText` (AirSync rich text → Asana HTML/plain text for loading) |
@@ -180,6 +181,7 @@ State persists across Lambda invocations via the SDK. The connector defines `Ext
 ```typescript
 interface ExtractorState {
   lastEmittedAccessRules?: { fingerprint: string; emittedAtMs: number };
+  workspaceRecordCheckpoints?: WorkspaceRecordCheckpoints;
   users:             { completed: boolean; offset: string; total: number };
   tasks:             { completed: boolean; offset: string; total: number; lastExtractedTaskIndex: number };
   tags:              { completed: boolean; offset: string; total: number };
@@ -203,6 +205,8 @@ The SDK persists connector state automatically when it sends the task response; 
 Access rules are extracted as a separate step after tasks, with their own scope and completion check. A timeout stops permission pagination between requests. A continuation after a timeout or rate limit rereads the complete snapshot without rerunning completed tasks. Responses missing policy fields or pagination offsets fail the step before any replacement is written.
 
 The access-rule fingerprint and emission time persist across incremental runs. Each run still reads the source grants. An unchanged snapshot is omitted until the sync unit's staggered 20–24 hour refresh interval expires. The state records extraction upload, not loader success. An empty set invalidates the fingerprint but cannot clear imported unified policies because AirSync does not support an empty replacement snapshot for this type.
+
+Ordinary incremental runs still list users, tags, groups and group memberships, but only upload changed, new, or due-for-refresh records and dependents of groups being uploaded. The connector keeps up to 1,024 hashed record checkpoints per type and refreshes each after the sync unit's staggered 20–24 hour interval. Uncached records always upload. Initial syncs and explicit backfills still send every selected record. Membership records remain add-only, and a timeout mid-team leaves that team pending.
 
 ## Asana API and Error Handling
 

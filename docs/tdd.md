@@ -182,6 +182,10 @@ Groups (teams) are forward-only (no reverse sync).
 
 Group memberships are forward-only.
 
+Ordinary incremental runs list all applicable workspace users, tags, groups, and group memberships. Before upload, the connector compares each normalized record's ID and content with its last emission. Generated timestamps and member ordering do not affect the comparison. State stores at most 1,024 hashed checkpoints per record type. Uncached records still upload, while a cached record refreshes on the next sync after the sync unit's staggered 20–24 hour interval. Initial syncs and explicit backfills upload every selected record. The SDK uploads rows before persisting fingerprints and cursors together. Checkpoints confirm extraction output only, so a failed load can persist until a refresh succeeds. Team membership records retain the add-only mapping and do not revoke members removed in Asana.
+
+When a group is uploaded, its membership record and the project's next applicable policy snapshot are eligible to upload again. The loader can recreate a missing destination group, so those dependent records must be able to resolve to the new destination ID.
+
 ### 2.2.10 Access Rule Field Mapping (project_memberships -> unified_authorization_policy)
 
 | DevRev Field       | Asana Field        | Transformation       | Forward | Reverse |
@@ -396,6 +400,7 @@ Loading (DevRev -> Asana) is implemented for tasks, subtasks, comments, links, a
 | `code/src/utils/loading-helpers.ts`                      | `handleLoadingError` (429 → delay), `resolveExternalId` (DevRev ID → Asana GID via mappers), `resolveRef` (reference object → Asana GID), `extractExternalIdFromRef` (extract external ID from SDK reference objects) |
 | `code/src/utils/field-extraction-helpers.ts`             | `toTimestamp`, `toDateOnly`, `extractCustomFields`, `extractSectionFromMemberships` — pure data transformation utilities |
 | `code/src/utils/permissions-helpers.ts`                  | `extractPermissions` — reads project grants, validates the complete listing, and emits or defers the access rule snapshot. |
+| `code/src/utils/incremental-records.ts`                  | Filters unchanged workspace records and bounds persisted upload checkpoints. |
 | `code/src/functions/loading/index.ts`                    | Loading orchestrator — defines `LoaderState`, calls `spawn()`        |
 | `code/src/functions/loading/workers/load-data.ts`        | Task, subtask, comment, and link create/update via `adapter.loadItemTypes()` |
 | `code/src/functions/loading/workers/load-attachments.ts` | Attachment download and upload via `adapter.loadAttachments()`       |

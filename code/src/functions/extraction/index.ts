@@ -1,6 +1,7 @@
 import { AirSyncEvent, spawn } from '@devrev/airsync-sdk';
 
 import initialDomainMapping from '@asana/initial_domain_mapping.json';
+import type { WorkspaceRecordCheckpoints } from '@utils/incremental-records';
 
 export interface TaskTraversalFrame {
   taskGid: string;
@@ -19,6 +20,7 @@ export interface TaskTraversalFrame {
 export interface ExtractorState {
   taskFieldIds?: string[];
   lastEmittedAccessRules?: { fingerprint: string; emittedAtMs: number };
+  workspaceRecordCheckpoints?: WorkspaceRecordCheckpoints;
   users: {
     completed: boolean;
     offset: string;
