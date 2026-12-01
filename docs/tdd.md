@@ -192,7 +192,7 @@ Group memberships are forward-only.
 
 Access rules are derived from Asana project memberships. Each distinct access level (`admin`, `editor`, `commenter`, `viewer`) produces a separate access rule record. Commenters get read access to tasks and subtasks, and comments inherit their parent's access. For `public_to_workspace` projects, workspace users and teams are added as viewers.
 
-Access rules have their own extraction step after tasks, scope check, and completion state. If permission extraction is interrupted or rate-limited, a continuation retries it even when task extraction has already completed.
+Access rules have their own extraction step after tasks, scope check, and completion state. A timeout stops further permission page requests, and an interrupted scan is retried from the first page even when task extraction has already completed. Missing visibility, malformed memberships, and invalid pagination fail the step before a replacement snapshot can be emitted.
 
 Incremental runs still read project visibility and all applicable membership pages. The connector sorts and deduplicates principals and fingerprints the complete normalized policy set without generated timestamps. It emits the full set when the fingerprint changes or on the next sync after the sync unit's stable 20–24 hour refresh interval expires. The SDK uploads the artifact before saving the fingerprint and emission time. This checkpoint does not confirm import, so an unapplied change may persist until a scheduled refresh succeeds. If the set is empty, the connector clears its checkpoint and emits no policy artifact. The loader does not support clearing the final unified policy with an empty snapshot, so previously imported grants can remain while the source set is empty.
 
@@ -395,7 +395,7 @@ Loading (DevRev -> Asana) is implemented for tasks, subtasks, comments, links, a
 | `code/src/utils/rich-text-helpers.ts`                    | `serializeToAsanaHtml`, `serializeToPlainText` — rich text to Asana HTML |
 | `code/src/utils/loading-helpers.ts`                      | `handleLoadingError` (429 → delay), `resolveExternalId` (DevRev ID → Asana GID via mappers), `resolveRef` (reference object → Asana GID), `extractExternalIdFromRef` (extract external ID from SDK reference objects) |
 | `code/src/utils/field-extraction-helpers.ts`             | `toTimestamp`, `toDateOnly`, `extractCustomFields`, `extractSectionFromMemberships` — pure data transformation utilities |
-| `code/src/utils/permissions-helpers.ts`                  | `extractPermissions` — fetches project memberships, groups by access level, produces access rule records. Groups and group memberships completed state is also set here. |
+| `code/src/utils/permissions-helpers.ts`                  | `extractPermissions` — reads project grants, validates the complete listing, and emits or defers the access rule snapshot. |
 | `code/src/functions/loading/index.ts`                    | Loading orchestrator — defines `LoaderState`, calls `spawn()`        |
 | `code/src/functions/loading/workers/load-data.ts`        | Task, subtask, comment, and link create/update via `adapter.loadItemTypes()` |
 | `code/src/functions/loading/workers/load-attachments.ts` | Attachment download and upload via `adapter.loadAttachments()`       |

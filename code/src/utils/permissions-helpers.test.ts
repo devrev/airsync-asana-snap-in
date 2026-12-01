@@ -109,6 +109,8 @@ describe('extractPermissions', () => {
 
     expect(adapter.state.groups.total).toBe(0);
     expect(adapter.state.group_memberships.total).toBe(0);
+    expect(adapter.state.groups.completed).toBe(false);
+    expect(adapter.state.group_memberships.completed).toBe(false);
     expect(adapter.state.access_rules.total).toBe(1);
   });
 
@@ -212,18 +214,20 @@ describe('extractPermissions', () => {
     });
     const adapter = createPermissionsAdapter();
     // Set timeout during membership fetching so it triggers before access rule creation
-    client.getProjectMembershipsForProject.mockImplementation(() => {
+    client.getProjectMembershipsForProject.mockImplementationOnce(() => {
       adapter.isTimeout = true;
       return Promise.resolve({
         data: {
           data: [{ gid: 'pm_u1', member: { gid: 'u1', resource_type: 'user', name: 'Alice' }, access_level: 'admin' }],
-          next_page: null,
+          next_page: { offset: 'next' },
         },
       });
     });
 
     await extractPermissions(client, adapter);
 
+    expect(client.getProjectMembershipsForProject).toHaveBeenCalledTimes(1);
+    expect(mockPush).not.toHaveBeenCalled();
     expect(adapter.state.access_rules.completed).toBe(false);
   });
 
@@ -303,5 +307,28 @@ describe('extractPermissions', () => {
     await expect(extractPermissions(client, adapter)).rejects.toThrow('invalid project memberships page');
     expect(mockPush).not.toHaveBeenCalled();
     expect(adapter.state.lastEmittedAccessRules).toEqual(previous);
+  });
+
+  it('rejects a project response without visibility before exporting policies', async () => {
+    const adapter = createPermissionsAdapter();
+    const client = createPermissionsClient({ memberships: [admin] });
+    client.getProject.mockResolvedValue({ data: { data: {} } });
+
+    await expect(extractPermissions(client, adapter)).rejects.toThrow('project privacy setting');
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(adapter.state.access_rules.completed).toBe(false);
+  });
+
+  it('rejects a membership missing its principal type instead of publishing a partial replacement', async () => {
+    const adapter = createPermissionsAdapter();
+    const client = createPermissionsClient({ memberships: [admin] });
+    client.getProjectMembershipsForProject.mockResolvedValue({ data: { data: [
+      { member: { gid: 'u1', resource_type: 'user' }, access_level: 'admin' },
+      { member: { gid: 'another-principal' }, access_level: 'editor' },
+    ] } });
+
+    await expect(extractPermissions(client, adapter)).rejects.toThrow('project membership principal');
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(adapter.state.access_rules.completed).toBe(false);
   });
 });

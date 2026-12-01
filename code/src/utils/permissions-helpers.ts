@@ -4,7 +4,7 @@ import { ExtractionAdapter, SyncMode } from '@devrev/airsync-sdk';
 import { AsanaClient } from '@asana/api-client';
 import { AccessLevel, ItemType } from '@asana/constants';
 import { normalizeAsanaAccessRule } from '@asana/data-normalization';
-import type { AsanaAccessRulePrivilege, AsanaProjectMembership } from '@asana/types';
+import type { AsanaAccessRulePrivilege, ListResponse, PaginatedRequest } from '@asana/types';
 
 import type { ExtractorState } from '../functions/extraction/index';
 
@@ -23,73 +23,32 @@ function refreshIntervalMs(syncUnitId: string): number {
   return 20 * HOUR_MS + (offset % (4 * HOUR_MS));
 }
 
-/**
- * Fetch all project memberships with pagination.
- * Returns the raw list of ProjectMembershipCompact objects.
- */
-async function fetchAllProjectMemberships(asanaClient: AsanaClient): Promise<AsanaProjectMembership[]> {
-  const memberships: AsanaProjectMembership[] = [];
-  let offset = '';
+/** Return a complete listing, or defer the entire snapshot on timeout. */
+async function fetchPermissionPages<T>(
+  adapter: ExtractionAdapter<ExtractorState>,
+  description: string,
+  fetchPage: (params: PaginatedRequest) => Promise<{ data: ListResponse<T> }>
+): Promise<T[] | undefined> {
+  const items: T[] = [];
+  let offset: string | undefined;
 
-  do {
-    const response = await asanaClient.getProjectMembershipsForProject({
-      ...(offset ? { offset } : {}),
-    });
+  while (!adapter.isTimeout) {
+    const response = await fetchPage(offset ? { offset } : {});
+    if (adapter.isTimeout) break;
+
     const page = response.data?.data;
-    if (!Array.isArray(page)) throw new Error('Asana returned an invalid project memberships page.');
-    memberships.push(...page);
-    offset = response.data?.next_page?.offset || '';
-  } while (offset);
+    if (!Array.isArray(page)) throw new Error(`Asana returned an invalid ${description} page.`);
+    items.push(...page);
 
-  return memberships;
-}
-
-/**
- * Fetch all workspace team GIDs for public_to_workspace permission assignment.
- */
-async function getAllWorkspaceTeamGids(asanaClient: AsanaClient): Promise<string[]> {
-  const teamGids: string[] = [];
-  let offset = '';
-
-  do {
-    const response = await asanaClient.getTeamsForWorkspace({
-      ...(offset ? { offset } : {}),
-    });
-    const teams = response.data?.data;
-    if (!Array.isArray(teams)) throw new Error('Asana returned an invalid workspace teams page.');
-    for (const team of teams) {
-      if (team.gid) {
-        teamGids.push(team.gid);
-      }
+    const nextPage = response.data?.next_page;
+    if (nextPage == null) return items;
+    if (typeof nextPage.offset !== 'string' || !nextPage.offset) {
+      throw new Error(`Asana returned an invalid ${description} pagination offset.`);
     }
-    offset = response.data?.next_page?.offset || '';
-  } while (offset);
+    offset = nextPage.offset;
+  }
 
-  return teamGids;
-}
-
-/**
- * Fetch all workspace user GIDs for public_to_workspace permission assignment.
- */
-async function getAllExtractedUserGids(asanaClient: AsanaClient): Promise<string[]> {
-  const userGids: string[] = [];
-  let offset = '';
-
-  do {
-    const response = await asanaClient.getUsersForWorkspace({
-      ...(offset ? { offset } : {}),
-    });
-    const users = response.data?.data;
-    if (!Array.isArray(users)) throw new Error('Asana returned an invalid workspace users page.');
-    for (const user of users) {
-      if (user.gid) {
-        userGids.push(user.gid);
-      }
-    }
-    offset = response.data?.next_page?.offset || '';
-  } while (offset);
-
-  return userGids;
+  console.log(`Timeout during Asana ${description} extraction. Deferring the permission snapshot.`);
 }
 
 /**
@@ -115,10 +74,16 @@ export async function extractPermissions(
   console.log('Starting permissions extraction...');
 
   const projectResponse = await asanaClient.getProject();
+  if (adapter.isTimeout) return;
   const privacySetting = projectResponse.data?.data?.privacy_setting;
+  if (privacySetting !== 'public_to_workspace' && privacySetting !== 'private_to_team' && privacySetting !== 'private') {
+    throw new Error('Asana returned a missing or unsupported project privacy setting.');
+  }
   console.log(`Project privacy setting: ${privacySetting}`);
 
-  const memberships = await fetchAllProjectMemberships(asanaClient);
+  const memberships = await fetchPermissionPages(adapter, 'project memberships', (params) =>
+    asanaClient.getProjectMembershipsForProject(params));
+  if (!memberships) return;
   console.log(`Fetched ${memberships.length} project memberships.`);
 
   // Separate members by type and group by access level
@@ -126,13 +91,15 @@ export async function extractPermissions(
   const accessLevelGroups: Record<string, string[]> = {};
 
   for (const membership of memberships) {
-    const accessLevel = membership.access_level ?? AccessLevel.VIEWER;
-    const memberGid = membership.member?.gid;
-    const memberType = membership.member?.resource_type;
+    const accessLevel = membership?.access_level;
+    const memberGid = membership?.member?.gid;
+    const memberType = membership?.member?.resource_type;
 
-    if (!memberGid) {
-      console.warn(`Skipping membership: member data is missing.`);
-      continue;
+    if (typeof memberGid !== 'string' || !memberGid || (memberType !== 'team' && memberType !== 'user')) {
+      throw new Error('Asana returned a missing or unsupported project membership principal.');
+    }
+    if (!accessLevel || !Object.values(AccessLevel).includes(accessLevel)) {
+      throw new Error('Asana returned a missing or unsupported project membership access level.');
     }
 
     if (memberType === 'team') {
@@ -159,28 +126,22 @@ export async function extractPermissions(
     // granting all workspace users and all workspace teams VIEWER access.
     console.log('Project is public_to_workspace. Adding all workspace users and teams as viewers.');
 
-    const allUserGids = await getAllExtractedUserGids(asanaClient);
-    if (!accessLevelUsers[AccessLevel.VIEWER]) {
-      accessLevelUsers[AccessLevel.VIEWER] = [];
-    }
-    const existingViewerSet = new Set(accessLevelUsers[AccessLevel.VIEWER]);
-    for (const gid of allUserGids) {
-      if (!existingViewerSet.has(gid)) {
-        accessLevelUsers[AccessLevel.VIEWER].push(gid);
-      }
+    const users = await fetchPermissionPages(adapter, 'workspace users', (params) =>
+      asanaClient.getUsersForWorkspace(params));
+    if (!users) return;
+    const viewerUsers = accessLevelUsers[AccessLevel.VIEWER] ??= [];
+    for (const user of users) {
+      if (typeof user?.gid !== 'string' || !user.gid) throw new Error('Asana returned a workspace user without a GID.');
+      viewerUsers.push(user.gid);
     }
 
-    const allTeamGids = await getAllWorkspaceTeamGids(asanaClient);
-    if (allTeamGids.length > 0) {
-      if (!accessLevelGroups[AccessLevel.VIEWER]) {
-        accessLevelGroups[AccessLevel.VIEWER] = [];
-      }
-      const existingGroupSet = new Set(accessLevelGroups[AccessLevel.VIEWER]);
-      for (const gid of allTeamGids) {
-        if (!existingGroupSet.has(gid)) {
-          accessLevelGroups[AccessLevel.VIEWER].push(gid);
-        }
-      }
+    const teams = await fetchPermissionPages(adapter, 'workspace teams', (params) =>
+      asanaClient.getTeamsForWorkspace(params));
+    if (!teams) return;
+    const viewerGroups = accessLevelGroups[AccessLevel.VIEWER] ??= [];
+    for (const team of teams) {
+      if (typeof team?.gid !== 'string' || !team.gid) throw new Error('Asana returned a workspace team without a GID.');
+      viewerGroups.push(team.gid);
     }
   } else {
     // Private project: access is limited to the explicit project members collected
@@ -209,7 +170,7 @@ export async function extractPermissions(
     const userIds = [...new Set(accessLevelUsers[level])].sort();
     const groupIds = [...new Set(accessLevelGroups[level])].sort();
     if (userIds.length === 0 && groupIds.length === 0) continue;
-    const privileges = ACCESS_LEVEL_PRIVILEGES[level] ?? ACCESS_LEVEL_PRIVILEGES[AccessLevel.VIEWER];
+    const privileges = ACCESS_LEVEL_PRIVILEGES[level];
     rules.push(normalizeAsanaAccessRule({
       accessLevel: level,
       userIds,
@@ -246,14 +207,7 @@ export async function extractPermissions(
     }
   }
 
-  adapter.state.groups.completed = true;
-  adapter.state.group_memberships.completed = true;
   adapter.state.access_rules.completed = true;
 
-  console.log(
-    `Permissions extraction completed. ` +
-      `Groups: ${adapter.state.groups.total}, ` +
-      `Group memberships: ${adapter.state.group_memberships.total}, ` +
-      `Access rules: ${adapter.state.access_rules.total}.`
-  );
+  console.log(`Permissions extraction completed. Access rules: ${adapter.state.access_rules.total}.`);
 }

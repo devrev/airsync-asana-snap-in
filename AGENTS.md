@@ -200,7 +200,7 @@ interface ExtractorState {
 
 The SDK persists connector state automatically when it sends the task response; SDK bookkeeping is stored separately. Upgrade between runs after v1 workers finish. Once v2 persists state, rollback requires a verified saved v1 state with the v1 connector, or explicit reset/reinitialization and reimport; draining alone does not restore v1 compatibility. On the next invocation, state is restored so extraction can resume. The `prepareStateForExtraction` function in `data-helpers.ts` resets entity progress for incremental syncs. Time-scoped extraction bounds (`extract_from` and `extract_to`) are read directly from `adapter.event.payload.event_context` — they are not stored in state.
 
-Access rules are extracted as a separate step after tasks, with their own scope and completion check. A timeout or rate limit during permissions extraction leaves them pending for the next invocation even when tasks are already complete.
+Access rules are extracted as a separate step after tasks, with their own scope and completion check. A timeout stops permission pagination between requests. A continuation after a timeout or rate limit rereads the complete snapshot without rerunning completed tasks. Responses missing policy fields or pagination offsets fail the step before any replacement is written.
 
 The access-rule fingerprint and emission time persist across incremental runs. Each run still reads the source grants. An unchanged snapshot is omitted until the sync unit's staggered 20–24 hour refresh interval expires. The state records extraction upload, not loader success. An empty set invalidates the fingerprint but cannot clear imported unified policies because AirSync does not support an empty replacement snapshot for this type.
 
