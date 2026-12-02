@@ -11,9 +11,11 @@ import {
 } from '@devrev/airsync-sdk';
 import path from 'path';
 
+import initialDomainMapping from '@asana/initial_domain_mapping.json';
 import { initialState } from '@functions/extraction';
 import { filterAlreadyMappedAttachments } from '@utils/data-helpers';
 import { resolveExternalId } from '@utils/loading-helpers';
+import { policyGroupKey } from '@utils/policy-replay';
 
 type SavedState = {
   stateVersion: number;
@@ -83,7 +85,8 @@ describe('SDK v2 migration over HTTP', () => {
     const worker = new Worker(bootstrap, {
       eval: true, stdout: true, stderr: true,
       workerData: {
-        event: input, initialState: structuredClone(initialState), asanaUrl: `${server.baseUrl}/api/1.0`,
+        event: input, initialState: structuredClone(initialState), initialDomainMapping,
+        asanaUrl: `${server.baseUrl}/api/1.0`,
         workerPath: path.join(__dirname, 'functions', phase, 'workers', `${workerName}.ts`),
       },
     });
@@ -232,11 +235,27 @@ describe('SDK v2 migration over HTTP', () => {
     expect(resumed.state?.connectorState.users.completed).toBe(true);
   });
 
-  it.each([true, false, undefined])('uses the task attachment flag (%s) during an initial sync', async (extractAttachments) => {
-    const objects = JSON.stringify({ tasks: { extract: true, extract_attachments: extractAttachments } });
-    server.setRoute({ method: 'GET', path: '/worker_data_url.get', status: 200, body: {
+  it.each([
+    [true, false, 200, 1],
+    [false, true, 200, 0],
+    [undefined, false, 200, 0],
+    [undefined, true, 200, 1],
+    [undefined, false, 404, 1],
+  ] as const)('uses the parent flag (%s), legacy scope (%s), and worker-state status (%s)',
+    async (extractAttachments, legacyAttachments, stateStatus, expectedCount) => {
+    const objects = JSON.stringify({
+      tasks: { extract: true, extract_attachments: extractAttachments },
+      ...(legacyAttachments ? { attachments: { extract: true } } : {}),
+    });
+    server.setRoute({ method: 'GET', path: '/worker_data_url.get', status: stateStatus, body: {
       state: JSON.stringify({ ...structuredClone(initialState), snapInVersionId: 'test_snap_in_version_id' }),
       objects,
+    } });
+    server.setRoute({ method: 'GET', path: '/api/1.0/projects/project', status: 200,
+      body: { data: { gid: 'project', privacy_setting: 'private' } } });
+    server.setRoute({ method: 'GET', path: '/api/1.0/memberships', status: 200, body: { data: [] } });
+    server.setRoute({ method: 'GET', path: '/internal/snap-ins.get', status: 200, body: {
+      snap_in: { imports: [{ name: 'asana' }], snap_in_version: { slug: 'asana-test' } },
     } });
     server.setRoute({ method: 'GET', path: '/api/1.0/projects/project/tasks', status: 200, body: { data: [{
       gid: 'task',
@@ -251,7 +270,6 @@ describe('SDK v2 migration over HTTP', () => {
 
     expect(callback.event_type).toBe('DATA_EXTRACTION_DONE');
     expect(callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'tasks', item_count: 1 }));
-    const expectedCount = extractAttachments === true ? 1 : 0;
     expect(state?.connectorState.attachments.total).toBe(expectedCount);
     const attachmentArtifacts = (callback.event_data.artifacts ?? [])
       .filter((artifact) => (artifact as { item_type: string }).item_type === 'attachments');
@@ -523,31 +541,43 @@ describe('SDK v2 migration over HTTP', () => {
       server.setRoute({ method: 'GET', path: tasksPath, status: 200, body: { data: [] } });
     };
     setup({ ...structuredClone(initialState), snapInVersionId: 'test_snap_in_version_id' });
-    server.setRoute({ method: 'GET', path: membershipsPath, status: 429,
-      headers: { 'Retry-After': '10' }, body: { errors: [] } });
+    server.setRoute({ method: 'GET', path: membershipsPath, status: 200,
+      body: { data: [{ member: { gid: 'admin', resource_type: 'user' }, access_level: 'admin' }],
+        next_page: { offset: 'second-page' } },
+      succeedThenFail: { successCount: 1, errorStatus: 429, errorBody: { errors: [] } },
+    });
     const input = event();
     input.payload.event_context.mode = 'INCREMENTAL';
     const delayed = await runWorker('data-extraction', input);
     expect(delayed.callback.event_type).toBe('DATA_EXTRACTION_DELAYED');
-    expect(delayed.callback.event_data.delay).toBe(10);
+    expect(delayed.callback.event_data.delay).toBe(60);
     expect(delayed.state?.connectorState.tasks.completed).toBe(true);
-    expect(delayed.state?.connectorState.access_rules).toEqual({ completed: false, total: 0 });
+    expect(delayed.callback.event_data.artifacts).toEqual([]);
+    expect(delayed.state?.connectorState.access_rules).toMatchObject({
+      completed: false, total: 0, scan: { offset: 'second-page', artifactIds: [expect.any(String)] },
+    });
 
     server.resetRoutes();
     setup(delayed.state);
     server.setRoute({ method: 'GET', path: membershipsPath, status: 200, body: { data: [
       { member: { gid: 'u1', resource_type: 'user' }, access_level: 'viewer' },
     ] } });
+    server.setRoute({ method: 'GET', path: '/internal/airdrop.artifacts.download-url', status: 200,
+      body: { download_url: `${server.baseUrl}/permission-page` } });
+    server.setRoute({ method: 'GET', path: '/permission-page', status: 200,
+      bodyBuffer: gzipSync(JSON.stringify({ type: 'user', id: 'admin', level: 'admin' }) + '\n') });
     input.payload.event_type = EventType.ContinueExtractingData;
     const resumed = await runWorker('data-extraction', input);
     expect(resumed.callback.event_type).toBe('DATA_EXTRACTION_DONE');
-    expect(resumed.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules', item_count: 1 }));
-    expect(resumed.state?.connectorState.access_rules).toEqual({ completed: true, total: 1 });
+    expect(resumed.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules', item_count: 2 }));
+    expect(resumed.state?.connectorState.access_rules).toEqual({ completed: true, total: 2 });
     expect(server.getRequestCount('GET', tasksPath)).toBe(0);
     expect(server.getRequestCount('GET', membershipsPath)).toBe(1);
+    const membershipRequest = new URL(server.getRequests('GET', membershipsPath)[0].url, server.baseUrl);
+    expect(membershipRequest.searchParams.get('offset')).toBe('second-page');
   });
 
-  it('skips unchanged policy uploads and preserves the checkpoint when a changed upload fails', async () => {
+  it('replays a policy until its exact load succeeds and preserves the checkpoint when an upload fails', async () => {
     const setup = (state: unknown, principal: string) => {
       server.resetRoutes();
       server.setRoute({ method: 'GET', path: '/api/1.0/projects/project', status: 200,
@@ -559,8 +589,18 @@ describe('SDK v2 migration over HTTP', () => {
         { member: { gid: principal, resource_type: 'user' }, access_level: 'viewer' },
       ] } });
     };
+    const reportPolicy = (runId: string, outcome: { created_count: number; failed_count: number }, errors: object[] = []) => {
+      server.setRoute({ method: 'POST', path: '/internal/airdrop.sync-units.history', status: 200, body: {
+        sync_history: [{ id: `don:integration:test:sync_history/${runId}`, sync_run: {
+          progress: { state: 'completed' },
+          error_set: errors,
+          report: { destination_items: [{ type: 'authorizationPolicies', ...outcome }] },
+        } }],
+      } });
+    };
     const input = event();
     input.payload.event_context.mode = 'INCREMENTAL';
+    input.payload.event_context.run_id = 'first-policy';
     setup({ ...structuredClone(initialState), snapInVersionId: 'test_snap_in_version_id' }, 'u1');
     const first = await runWorker('data-extraction', input);
     expect(first.callback.event_type).toBe('DATA_EXTRACTION_DONE');
@@ -569,11 +609,13 @@ describe('SDK v2 migration over HTTP', () => {
     expect(checkpoint).toBeDefined();
 
     setup(first.state, 'u1');
+    input.payload.event_context.run_id = 'second-policy';
+    reportPolicy('first-policy', { created_count: 1, failed_count: 0 });
     const unchanged = await runWorker('data-extraction', input);
     expect(unchanged.callback.event_type).toBe('DATA_EXTRACTION_DONE');
     expect(unchanged.callback.event_data.artifacts).toEqual([]);
     expect(unchanged.state?.connectorState.access_rules).toEqual({ completed: true, total: 0 });
-    expect(unchanged.state?.connectorState.lastEmittedAccessRules).toEqual(checkpoint);
+    expect(unchanged.state?.connectorState.lastEmittedAccessRules).toEqual({ ...checkpoint, applied: true });
 
     setup(unchanged.state, 'u1');
     const backfillInput = event();
@@ -595,10 +637,36 @@ describe('SDK v2 migration over HTTP', () => {
     expect(failed.state).toBeUndefined();
 
     setup(unchanged.state, 'u2');
+    input.payload.event_context.run_id = 'revocation';
     const retry = await runWorker('data-extraction', input);
     expect(retry.callback.event_type).toBe('DATA_EXTRACTION_DONE');
     expect(retry.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules' }));
     expect(retry.state?.connectorState.lastEmittedAccessRules?.fingerprint).not.toBe(checkpoint?.fingerprint);
+
+    setup(retry.state, 'u2');
+    input.payload.event_context.run_id = 'repair-apply-failure';
+    reportPolicy('revocation', { created_count: 0, failed_count: 1 });
+    const failedApply = await runWorker('data-extraction', input);
+    expect(failedApply.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules' }));
+
+    setup(failedApply.state, 'u2');
+    input.payload.event_context.run_id = 'repair-cleanup-failure';
+    reportPolicy('repair-apply-failure', { created_count: 1, failed_count: 0 }, [{ short_message: 'Failed to delete an AirSync authorization policy.' }]);
+    const cleanupFailure = await runWorker('data-extraction', input);
+    expect(cleanupFailure.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules' }));
+
+    setup(cleanupFailure.state, 'u2');
+    input.payload.event_context.run_id = 'repair-missing-history';
+    server.setRoute({ method: 'POST', path: '/internal/airdrop.sync-units.history', status: 403, body: {} });
+    const missingHistory = await runWorker('data-extraction', input);
+    expect(missingHistory.callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'access_rules' }));
+
+    setup(missingHistory.state, 'u2');
+    input.payload.event_context.run_id = 'confirmed-policy';
+    reportPolicy('repair-missing-history', { created_count: 1, failed_count: 0 });
+    const confirmed = await runWorker('data-extraction', input);
+    expect(confirmed.callback.event_type).toBe('DATA_EXTRACTION_DONE');
+    expect(confirmed.callback.event_data.artifacts).toEqual([]);
   });
 
   it('exports only changed workspace records on repeated incremental runs', async () => {
@@ -648,7 +716,9 @@ describe('SDK v2 migration over HTTP', () => {
     expect(types(changed.callback)).toEqual(['group_memberships:1', 'tags:1', 'users:1']);
 
     expect(changed.state).toBeDefined();
-    changed.state!.connectorState.lastEmittedAccessRules = { fingerprint: 'prior-rules', emittedAtMs: Date.now() };
+    changed.state!.connectorState.lastEmittedAccessRules = {
+      fingerprint: 'prior-rules', emittedAtMs: Date.now(), groupKeys: [policyGroupKey('team1')],
+    };
     setup(changed.state, 'group-changed');
     const groupChanged = await runWorker('data-extraction', input);
     expect(groupChanged.callback.event_type).toBe('DATA_EXTRACTION_DONE');

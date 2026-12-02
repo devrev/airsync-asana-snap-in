@@ -4,8 +4,10 @@ import { ExtractionAdapter } from '@devrev/airsync-sdk';
 import { AsanaClient } from '@asana/api-client';
 import { AccessLevel, ItemType } from '@asana/constants';
 import { normalizeAsanaAccessRule } from '@asana/data-normalization';
-import type { AsanaAccessRulePrivilege, ListResponse, PaginatedRequest } from '@asana/types';
+import type { AsanaAccessRulePrivilege, ListResponse } from '@asana/types';
+import { isExpiredPaginationTokenError } from '@utils/data-helpers';
 import { isOrdinaryIncrementalSync, refreshIntervalMs } from '@utils/incremental-records';
+import { policyGroupKey, wasPolicyApplied } from '@utils/policy-replay';
 
 import type { ExtractorState } from '../functions/extraction/index';
 
@@ -16,32 +18,62 @@ const ACCESS_LEVEL_PRIVILEGES: Record<string, AsanaAccessRulePrivilege[]> = {
   [AccessLevel.VIEWER]: ['read'],
 };
 
-/** Return a complete listing, or defer the entire snapshot on timeout. */
-async function fetchPermissionPages<T>(
-  adapter: ExtractionAdapter<ExtractorState>,
-  description: string,
-  fetchPage: (params: PaginatedRequest) => Promise<{ data: ListResponse<T> }>
-): Promise<T[] | undefined> {
-  const items: T[] = [];
-  let offset: string | undefined;
+type PrivacySetting = 'public_to_workspace' | 'private_to_team' | 'private';
+type PermissionStage = 'project memberships' | 'workspace users' | 'workspace teams';
+type PermissionGrant = { type: 'user' | 'team'; id: string; level: string };
 
-  while (!adapter.isTimeout) {
-    const response = await fetchPage(offset ? { offset } : {});
-    if (adapter.isTimeout) break;
+export interface PermissionScan {
+  runId: string;
+  privacy: PrivacySetting;
+  stage: PermissionStage | 'complete';
+  offset?: string;
+  artifactIds: string[];
+}
 
-    const page = response.data?.data;
-    if (!Array.isArray(page)) throw new Error(`Asana returned an invalid ${description} page.`);
-    items.push(...page);
+function parsePage<T>(
+  data: ListResponse<T>,
+  stage: PermissionStage,
+  toGrant: (value: T) => PermissionGrant
+): { grants: PermissionGrant[]; nextOffset?: string } {
+  if (!Array.isArray(data?.data)) throw new Error(`Asana returned an invalid ${stage} page.`);
+  const next = data.next_page;
+  if (next != null && (typeof next.offset !== 'string' || !next.offset)) {
+    throw new Error(`Asana returned an invalid ${stage} pagination offset.`);
+  }
+  return { grants: data.data.map(toGrant), nextOffset: next?.offset };
+}
 
-    const nextPage = response.data?.next_page;
-    if (nextPage == null) return items;
-    if (typeof nextPage.offset !== 'string' || !nextPage.offset) {
-      throw new Error(`Asana returned an invalid ${description} pagination offset.`);
-    }
-    offset = nextPage.offset;
+async function readPermissionPage(client: AsanaClient, stage: PermissionStage, offset?: string) {
+  const params = offset ? { offset } : {};
+  if (stage === 'project memberships') {
+    const { data } = await client.getProjectMembershipsForProject(params);
+    return parsePage(data, stage, (membership) => {
+      const { access_level: level, member } = membership ?? {};
+      const { gid: id, resource_type: type } = member ?? {};
+      if (typeof id !== 'string' || !id || (type !== 'team' && type !== 'user')) {
+        throw new Error('Asana returned a missing or unsupported project membership principal.');
+      }
+      if (!level || !Object.values(AccessLevel).includes(level)) {
+        throw new Error('Asana returned a missing or unsupported project membership access level.');
+      }
+      return { type, id, level };
+    });
   }
 
-  console.log(`Timeout during Asana ${description} extraction. Deferring the permission snapshot.`);
+  const users = stage === 'workspace users';
+  const { data } = users ? await client.getUsersForWorkspace(params) : await client.getTeamsForWorkspace(params);
+  return parsePage<{ gid?: string }>(data, stage, (principal) => {
+    if (typeof principal?.gid !== 'string' || !principal.gid) {
+      throw new Error(`Asana returned a ${users ? 'workspace user' : 'workspace team'} without a GID.`);
+    }
+    return { type: users ? 'user' : 'team', id: principal.gid, level: AccessLevel.VIEWER };
+  });
+}
+
+function nextPermissionStage(scan: PermissionScan): PermissionScan['stage'] {
+  if (scan.stage === 'project memberships' && scan.privacy === 'public_to_workspace') return 'workspace users';
+  if (scan.stage === 'workspace users') return 'workspace teams';
+  return 'complete';
 }
 
 /**
@@ -74,133 +106,96 @@ export async function extractPermissions(
   }
   console.log(`Project privacy setting: ${privacySetting}`);
 
-  const memberships = await fetchPermissionPages(adapter, 'project memberships', (params) =>
-    asanaClient.getProjectMembershipsForProject(params));
-  if (!memberships) return;
-  console.log(`Fetched ${memberships.length} project memberships.`);
-
-  // Separate members by type and group by access level
-  const accessLevelUsers: Record<string, string[]> = {};
-  const accessLevelGroups: Record<string, string[]> = {};
-
-  for (const membership of memberships) {
-    const accessLevel = membership?.access_level;
-    const memberGid = membership?.member?.gid;
-    const memberType = membership?.member?.resource_type;
-
-    if (typeof memberGid !== 'string' || !memberGid || (memberType !== 'team' && memberType !== 'user')) {
-      throw new Error('Asana returned a missing or unsupported project membership principal.');
-    }
-    if (!accessLevel || !Object.values(AccessLevel).includes(accessLevel)) {
-      throw new Error('Asana returned a missing or unsupported project membership access level.');
-    }
-
-    if (memberType === 'team') {
-      if (!accessLevelGroups[accessLevel]) {
-        accessLevelGroups[accessLevel] = [];
+  const accessRules = adapter.state.access_rules;
+  const runId = adapter.event.payload.event_context.run_id;
+  const startScan = (): PermissionScan => ({ runId, privacy: privacySetting, stage: 'project memberships', artifactIds: [] });
+  const saved = accessRules.scan;
+  let scan = saved?.runId === runId && saved?.privacy === privacySetting ? { ...saved } : startScan();
+  let pendingGrants: PermissionGrant[] = [];
+  let restarted = false;
+  try {
+    while (!adapter.isTimeout && scan.stage !== 'complete') {
+      try {
+        const page = await readPermissionPage(asanaClient, scan.stage, scan.offset);
+        // A request that finishes during soft timeout still yielded a complete page.
+        pendingGrants.push(...page.grants);
+        scan.offset = page.nextOffset;
+        if (!scan.offset) scan.stage = nextPermissionStage(scan);
+      } catch (error) {
+        if (!scan.offset || restarted || !isExpiredPaginationTokenError(error)) throw error;
+        console.warn('Saved permission pagination offset expired. Restarting the snapshot.');
+        scan = startScan();
+        pendingGrants = [];
+        restarted = true;
       }
-      accessLevelGroups[accessLevel].push(memberGid);
-    } else {
-      if (!accessLevelUsers[accessLevel]) {
-        accessLevelUsers[accessLevel] = [];
+    }
+    if (adapter.isTimeout) return;
+
+    const accessLevelUsers: Record<string, Set<string>> = {};
+    const accessLevelGroups: Record<string, Set<string>> = {};
+    const collect = (grants: PermissionGrant[]) => {
+      for (const { id, type, level } of grants) {
+        const target = type === 'team' ? accessLevelGroups : accessLevelUsers;
+        (target[level] ??= new Set()).add(id);
       }
-      accessLevelUsers[accessLevel].push(memberGid);
+    };
+    for (const id of scan.artifactIds) {
+      collect(await adapter.downloadArtifact<PermissionGrant>(id));
+      if (adapter.isTimeout) return;
     }
-  }
+    collect(pendingGrants);
 
-  // Grant access according to the project's privacy setting.
-  //
-  // A private Asana project is only visible to its explicit members, so access must
-  // be limited to the members collected above. Only a project that is public to the
-  // whole workspace should grant workspace-wide access; otherwise every workspace
-  // user/team would inherit read access to a private project's synced tasks.
-  if (privacySetting === 'public_to_workspace') {
-    // The project is visible to everyone in the workspace, so mirror that by
-    // granting all workspace users and all workspace teams VIEWER access.
-    console.log('Project is public_to_workspace. Adding all workspace users and teams as viewers.');
-
-    const users = await fetchPermissionPages(adapter, 'workspace users', (params) =>
-      asanaClient.getUsersForWorkspace(params));
-    if (!users) return;
-    const viewerUsers = accessLevelUsers[AccessLevel.VIEWER] ??= [];
-    for (const user of users) {
-      if (typeof user?.gid !== 'string' || !user.gid) throw new Error('Asana returned a workspace user without a GID.');
-      viewerUsers.push(user.gid);
-    }
-
-    const teams = await fetchPermissionPages(adapter, 'workspace teams', (params) =>
-      asanaClient.getTeamsForWorkspace(params));
-    if (!teams) return;
-    const viewerGroups = accessLevelGroups[AccessLevel.VIEWER] ??= [];
-    for (const team of teams) {
-      if (typeof team?.gid !== 'string' || !team.gid) throw new Error('Asana returned a workspace team without a GID.');
-      viewerGroups.push(team.gid);
-    }
-  } else {
-    // Private project: access is limited to the explicit project members collected
-    // above (users and teams that were directly granted access in Asana). Do NOT
-    // grant any workspace-wide access here.
-    const directUserCount = Object.values(accessLevelUsers).reduce((sum, ids) => sum + ids.length, 0);
-    const directGroupCount = Object.values(accessLevelGroups).reduce((sum, ids) => sum + ids.length, 0);
-    console.log(
-      `Private project ('${privacySetting}'): restricting access to ` +
-        `${directUserCount} direct member user(s) and ${directGroupCount} direct member team(s).`
-    );
-  }
-
-  if (adapter.isTimeout) {
-    console.log('Timeout during permissions extraction (before access rules).');
-    return;
-  }
-
-  // Build the complete snapshot in a stable order regardless of Asana page order.
-  // Only tasks and subtasks support object-level access; comments inherit from parent
-  const allAccessLevels = new Set([...Object.keys(accessLevelUsers), ...Object.keys(accessLevelGroups)]);
-  const recordTypes = ['tasks', 'subtasks'];
-
-  const rules = [];
-  for (const level of [...allAccessLevels].sort()) {
-    const userIds = [...new Set(accessLevelUsers[level])].sort();
-    const groupIds = [...new Set(accessLevelGroups[level])].sort();
-    if (userIds.length === 0 && groupIds.length === 0) continue;
-    const privileges = ACCESS_LEVEL_PRIVILEGES[level];
-    rules.push(normalizeAsanaAccessRule({
+    // Emit a complete, stable snapshot. Comments inherit the owning record's access.
+    const levels = new Set([...Object.keys(accessLevelUsers), ...Object.keys(accessLevelGroups)]);
+    const rules = [...levels].sort().map((level) => normalizeAsanaAccessRule({
       accessLevel: level,
-      userIds,
-      groupIds,
-      privileges,
-      recordTypes,
+      userIds: [...(accessLevelUsers[level] ?? [])].sort(),
+      groupIds: [...(accessLevelGroups[level] ?? [])].sort(),
+      privileges: ACCESS_LEVEL_PRIVILEGES[level],
+      recordTypes: [ItemType.TASKS, ItemType.SUBTASKS],
     }));
-  }
 
-  const previous = adapter.state.lastEmittedAccessRules;
-  if (rules.length === 0) {
-    if (previous) console.warn('Asana returned no grants. AirSync cannot clear an empty unified policy snapshot.');
-    // Omission cannot clear previous grants. If grants reappear, send a fresh snapshot.
-    delete adapter.state.lastEmittedAccessRules;
-  } else {
-    const context = adapter.event.payload.event_context;
-    const fingerprint = createHash('sha256')
-      .update(JSON.stringify(rules.map(({ id, data }) => ({ id, data }))))
-      .digest('hex');
-    const now = Date.now();
-    const age = previous ? now - previous.emittedAtMs : Infinity;
-    const skip = isOrdinaryIncrementalSync(context) && previous?.fingerprint === fingerprint &&
-      age >= 0 && age < refreshIntervalMs(context.sync_unit_id);
-
-    if (skip) {
-      console.log('Asana access rules are unchanged and not due for refresh.');
+    const previous = adapter.state.lastEmittedAccessRules;
+    if (rules.length === 0) {
+      if (previous) console.warn('Asana returned no grants. AirSync cannot clear an empty unified policy snapshot.');
+      delete adapter.state.lastEmittedAccessRules;
     } else {
-      const repo = adapter.getRepo(ItemType.ACCESS_RULES);
-      if (!repo) throw new Error('Asana access rules extraction repository is unavailable.');
-      await repo.push(rules);
-      // SDK finalization uploads buffered records before persisting this state.
-      adapter.state.lastEmittedAccessRules = { fingerprint, emittedAtMs: Date.now() };
-      adapter.state.access_rules.total += rules.length;
+      const context = adapter.event.payload.event_context;
+      const fingerprint = createHash('sha256')
+        .update(JSON.stringify(rules.map(({ id, data }) => ({ id, data }))))
+        .digest('hex');
+      const age = previous ? Date.now() - previous.emittedAtMs : Infinity;
+      const skip = isOrdinaryIncrementalSync(context) && previous?.fingerprint === fingerprint &&
+        age >= 0 && age < refreshIntervalMs(context.sync_unit_id) &&
+        await wasPolicyApplied(adapter.event, previous);
+      if (adapter.isTimeout) return;
+
+      if (skip) {
+        previous.applied = true;
+        console.log('Asana access rules match the confirmed snapshot and are not due for refresh.');
+      } else {
+        const repo = adapter.getRepo(ItemType.ACCESS_RULES);
+        if (!repo) throw new Error('Asana access rules extraction repository is unavailable.');
+        const groups = new Set(Object.values(accessLevelGroups).flatMap((ids) => [...ids]));
+        // Oversized dependency sets stay replayable without growing worker state.
+        const groupKeys = groups.size <= 1024 ? [...groups].map(policyGroupKey) : undefined;
+        await repo.push(rules);
+        adapter.state.lastEmittedAccessRules = { fingerprint, emittedAtMs: Date.now(), runId, itemCount: rules.length, groupKeys };
+        accessRules.total += rules.length;
+      }
+    }
+    accessRules.completed = true;
+    delete accessRules.scan;
+  } finally {
+    if (!accessRules.completed) {
+      // Keep principal lists in private artifacts rather than SDK-logged worker state.
+      if (pendingGrants.length) {
+        const { id } = await adapter.uploadArtifact('asana_permission_scan', pendingGrants);
+        scan.artifactIds = [...scan.artifactIds, id];
+      }
+      accessRules.scan = scan;
     }
   }
-
-  adapter.state.access_rules.completed = true;
 
   console.log(`Permissions extraction completed. Access rules: ${adapter.state.access_rules.total}.`);
 }

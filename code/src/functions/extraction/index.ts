@@ -2,6 +2,8 @@ import { AirSyncEvent, spawn } from '@devrev/airsync-sdk';
 
 import initialDomainMapping from '@asana/initial_domain_mapping.json';
 import type { WorkspaceRecordCheckpoints } from '@utils/incremental-records';
+import type { PermissionScan } from '@utils/permissions-helpers';
+import type { PolicyCheckpoint } from '@utils/policy-replay';
 
 export interface TaskTraversalFrame {
   taskGid: string;
@@ -19,7 +21,7 @@ export interface TaskTraversalFrame {
 // process for a particular record type (users, tasks, or attachments) is finished.
 export interface ExtractorState {
   taskFieldIds?: string[];
-  lastEmittedAccessRules?: { fingerprint: string; emittedAtMs: number };
+  lastEmittedAccessRules?: PolicyCheckpoint;
   workspaceRecordCheckpoints?: WorkspaceRecordCheckpoints;
   users: {
     completed: boolean;
@@ -68,6 +70,7 @@ export interface ExtractorState {
   access_rules: {
     completed: boolean;
     total: number;
+    scan?: PermissionScan;
   };
 }
 

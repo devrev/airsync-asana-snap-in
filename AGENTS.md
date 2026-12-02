@@ -70,7 +70,7 @@ flowchart LR
 3. **Workers**: Extraction workers register with `processExtractionTask()` and loading workers with `processLoadingTask()`. Their task receives a phase-specific adapter and returns a `TaskResult` with success, progress, delay, or error status. The SDK handles event emission and timeout defaults. Extraction adapters expose repos and attachment streaming; loading adapters expose item and attachment loading.
 4. **Data flow**: Data fetched from Asana is normalized (Asana format to DevRev format) and pushed to repos via `adapter.getRepo(itemType)?.push(items)`. The SDK uploads repo contents as JSONL artifacts to the AirSync platform.
 
-During data extraction, attachment descriptors follow the owning task, subtask, or comment type's `extract_attachments` flag in the platform extraction scope. The `attachments` repository queues those descriptors for the streaming worker.
+During data extraction, attachment descriptors follow the owning task, subtask, or comment type's `extract_attachments` flag in the platform extraction scope. An absent parent flag uses the SDK's legacy attachment selection, including its initial-state fallback. The `attachments` repository queues those descriptors for the streaming worker.
 
 When extraction has a lower time bound, a task's story request can be skipped if its own `modified_at` predates the window and it has no eligible in-window file needing owner resolution. Each descendant is evaluated independently.
 
@@ -195,7 +195,7 @@ interface ExtractorState {
   links:             { completed: boolean; total: number };
   groups:            { completed: boolean; offset: string; total: number };
   group_memberships: { completed: boolean; total: number };
-  access_rules:      { completed: boolean; total: number };
+  access_rules:      { completed: boolean; total: number; scan?: PermissionScan };
 }
 ```
 
@@ -206,11 +206,11 @@ interface ExtractorState {
 
 The SDK persists connector state automatically when it sends the task response; SDK bookkeeping is stored separately. Upgrade between runs after v1 workers finish. Once v2 persists state, rollback requires a verified saved v1 state with the v1 connector, or explicit reset/reinitialization and reimport; draining alone does not restore v1 compatibility. On the next invocation, state is restored so extraction can resume. The `prepareStateForExtraction` function in `data-helpers.ts` resets entity progress for incremental syncs. Time-scoped extraction bounds (`extract_from` and `extract_to`) are read directly from `adapter.event.payload.event_context` — they are not stored in state.
 
-Access rules are extracted as a separate step after tasks, with their own scope and completion check. A timeout stops permission pagination between requests. A continuation after a timeout or rate limit rereads the complete snapshot without rerunning completed tasks. Responses missing policy fields or pagination offsets fail the step before any replacement is written.
+Access rules are extracted as a separate step after tasks, with their own scope and completion check. On timeout or rate limit, the connector saves the next cursor and spill artifact IDs for fully read pages. A continuation resumes that scan without rerunning completed tasks. Expired pagination or changed project visibility restarts the snapshot. Malformed pages fail the step before any replacement is written.
 
-The access-rule fingerprint and emission time persist across incremental runs. Each run still reads the source grants. Ordinary incremental runs omit unchanged snapshots until the sync unit's staggered 20–24 hour refresh interval expires. Initial syncs and explicit backfills emit the full nonempty snapshot. The checkpoint confirms extraction upload only. An empty set invalidates the fingerprint, and existing grants can remain because AirSync does not support an empty replacement snapshot for this type.
+The access-rule fingerprint, emission time, and run identity persist across incremental runs. Each run still reads the source grants. An ordinary incremental run suppresses an unchanged snapshot only after the exact previous run reports full policy application without reported errors, and only until the staggered 20–24 hour refresh interval expires. Failed, missing, or unreadable results keep the snapshot eligible for replay on the next run. Initial syncs and explicit backfills emit the full nonempty snapshot. An empty set invalidates the fingerprint, and existing grants can remain because AirSync does not support an empty unified policy replacement snapshot.
 
-Ordinary incremental runs still list users, tags, groups and group memberships, but only upload changed, new, or due-for-refresh records and dependents of groups being uploaded. A group upload invalidates its membership and policy checkpoints even when those types are out of scope. The connector keeps up to 1,024 hashed record checkpoints per type and refreshes each after the sync unit's staggered 20–24 hour interval. Uncached records always upload. Initial syncs and explicit backfills still send every selected record. Membership records remain add-only, and a timeout mid-team leaves that team pending.
+Ordinary incremental runs still list users, tags, groups and group memberships, but only upload changed, new, or due-for-refresh records and dependents of groups being uploaded. A group upload invalidates its membership checkpoint and any policy checkpoint that references the group. The connector keeps up to 1,024 hashed record checkpoints per type and refreshes each after the sync unit's staggered 20–24 hour interval. Uncached records always upload. Initial syncs and explicit backfills still send every selected record. Membership records remain add-only, and a timeout mid-team leaves that team pending.
 
 ## Asana API and Error Handling
 

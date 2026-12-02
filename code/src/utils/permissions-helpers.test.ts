@@ -6,15 +6,22 @@ describe('extractPermissions', () => {
   const mockPush = jest.fn();
 
   function createPermissionsAdapter(overrides?: { isTimeout?: boolean; accessRulesCompleted?: boolean }) {
+    const artifacts = new Map<string, unknown[]>();
     return {
       isTimeout: overrides?.isTimeout ?? false,
-      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit-1' } } },
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit-1', run_id: 'run-1' } } },
       state: {
         groups: { completed: false, offset: '', total: 0 },
         group_memberships: { completed: false, total: 0 },
         access_rules: { completed: overrides?.accessRulesCompleted ?? false, total: 0 },
       },
       getRepo: jest.fn().mockReturnValue({ push: mockPush }),
+      uploadArtifact: jest.fn(async (_itemType: string, grants: unknown[]) => {
+        const id = `page-${artifacts.size}`;
+        artifacts.set(id, structuredClone(grants));
+        return { id };
+      }),
+      downloadArtifact: jest.fn(async (id: string) => artifacts.get(id)),
     } as any;
   }
 
@@ -231,6 +238,57 @@ describe('extractPermissions', () => {
     expect(adapter.state.access_rules.completed).toBe(false);
   });
 
+  it('resumes consecutive timeouts from the next completed page and emits one complete snapshot', async () => {
+    const adapter = createPermissionsAdapter();
+    const client = createPermissionsClient({});
+    const page = (gid: string, next?: string) => ({
+      data: { data: [{ member: { gid, resource_type: 'user' }, access_level: 'viewer' }],
+        next_page: next ? { offset: next } : null },
+    });
+    client.getProjectMembershipsForProject
+      .mockImplementationOnce(async () => { adapter.isTimeout = true; return page('u1', 'second'); })
+      .mockImplementationOnce(async () => { adapter.isTimeout = true; return page('u2', 'third'); })
+      .mockResolvedValueOnce(page('u3'));
+
+    await extractPermissions(client, adapter);
+    expect(adapter.state.access_rules.scan).toMatchObject({ offset: 'second', artifactIds: ['page-0'] });
+    adapter.state = JSON.parse(JSON.stringify(adapter.state));
+    adapter.isTimeout = false;
+    await extractPermissions(client, adapter);
+    expect(adapter.state.access_rules.scan).toMatchObject({ offset: 'third', artifactIds: ['page-0', 'page-1'] });
+    expect(mockPush).not.toHaveBeenCalled();
+
+    adapter.state = JSON.parse(JSON.stringify(adapter.state));
+    adapter.isTimeout = false;
+    await extractPermissions(client, adapter);
+
+    expect(client.getProjectMembershipsForProject.mock.calls).toEqual([[{}], [{ offset: 'second' }], [{ offset: 'third' }]]);
+    expect(mockPush).toHaveBeenCalledTimes(1);
+    expect(mockPush.mock.calls[0][0][0].data.permission_users).toEqual(['u1', 'u2', 'u3']);
+    expect(adapter.state.access_rules).toEqual({ completed: true, total: 1 });
+  });
+
+  it('discards previously collected grants before restarting an expired scan', async () => {
+    const adapter = createPermissionsAdapter();
+    const client = createPermissionsClient({});
+    client.getProjectMembershipsForProject.mockImplementationOnce(async () => {
+      adapter.isTimeout = true;
+      return { data: { data: [{ member: { gid: 'removed', resource_type: 'user' }, access_level: 'viewer' }],
+        next_page: { offset: 'expired' } } };
+    });
+    await extractPermissions(client, adapter);
+
+    adapter.isTimeout = false;
+    client.getProjectMembershipsForProject
+      .mockRejectedValueOnce({ isAxiosError: true, response: { status: 400, data: { errors: [{ message: 'Pagination token has expired' }] } } })
+      .mockResolvedValueOnce({ data: { data: [{ member: { gid: 'current', resource_type: 'user' }, access_level: 'viewer' }] } });
+    await extractPermissions(client, adapter);
+
+    expect(client.getProjectMembershipsForProject.mock.calls).toEqual([[{}], [{ offset: 'expired' }], [{}]]);
+    expect(adapter.downloadArtifact).not.toHaveBeenCalled();
+    expect(mockPush.mock.calls[0][0][0].data.permission_users).toEqual(['current']);
+  });
+
   it('should handle empty project memberships', async () => {
     const client = createPermissionsClient({ memberships: [] });
     const adapter = createPermissionsAdapter();
@@ -256,6 +314,7 @@ describe('extractPermissions', () => {
     const adapter = createPermissionsAdapter();
     await extractPermissions(createPermissionsClient({ memberships: [admin, viewer] }), adapter);
     const first = adapter.state.lastEmittedAccessRules;
+    first.applied = true;
 
     clock.mockReturnValue(start + 19 * 60 * 60 * 1000);
     await nextIncremental(adapter, { memberships: [viewer, admin, viewer] });
@@ -266,7 +325,7 @@ describe('extractPermissions', () => {
     clock.mockReturnValue(start + 24 * 60 * 60 * 1000);
     await nextIncremental(adapter, { memberships: [viewer, admin] });
     expect(mockPush.mock.calls[0][0]).toHaveLength(2);
-    expect(adapter.state.lastEmittedAccessRules).toEqual({ fingerprint: first.fingerprint, emittedAtMs: Date.now() });
+    expect(adapter.state.lastEmittedAccessRules).toMatchObject({ fingerprint: first.fingerprint, emittedAtMs: Date.now() });
   });
 
   it('resends an unchanged policy for an explicit backfill', async () => {

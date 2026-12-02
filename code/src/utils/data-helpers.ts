@@ -18,6 +18,7 @@ import {
   stripAssetUrlsFromText,
 } from '@utils/attachment-helpers';
 import { forgetWorkspaceRecord, pruneWorkspaceRecordCheckpoints, pushWorkspaceRecords } from '@utils/incremental-records';
+import { policyGroupKey } from '@utils/policy-replay';
 import { serializeError } from '@utils/serialize-error';
 
 import { ExtractorState, initialState, TaskTraversalFrame } from '../functions/extraction/index';
@@ -191,7 +192,9 @@ export async function extractGroups(
 
       // The loader may recreate a missing DevRev group when it processes this row.
       // Invalidate dependents even when their record types are out of scope.
-      if (groupsEmitted) delete adapter.state.lastEmittedAccessRules;
+      if (groupsEmitted && adapter.state.lastEmittedAccessRules?.groupKeys?.includes(policyGroupKey(team.gid))) {
+        delete adapter.state.lastEmittedAccessRules;
+      }
       if (groupsEmitted || (includeMemberships && !teamUserGids.length)) {
         forgetWorkspaceRecord(adapter.state, ItemType.GROUP_MEMBERSHIPS, membershipItem.id);
       }
@@ -376,8 +379,9 @@ async function extractTaskRecord(
   // SDK 2.3 preserves this platform field but does not include it in its scope type.
   const scope: Record<string, { extract: boolean; extract_attachments?: boolean }> = adapter.extractionScope;
   const taskType = depth === 0 ? ItemType.TASKS : ItemType.SUBTASKS;
-  const includeTaskAttachments = scope[taskType]?.extract_attachments === true;
-  const includeCommentAttachments = scope[ItemType.COMMENTS]?.extract_attachments === true;
+  const legacyAttachmentScope = adapter.shouldExtract(ItemType.ATTACHMENTS);
+  const includeTaskAttachments = (scope[taskType]?.extract_attachments ?? legacyAttachmentScope) === true;
+  const includeCommentAttachments = (scope[ItemType.COMMENTS]?.extract_attachments ?? legacyAttachmentScope) === true;
   const includeComments = adapter.shouldExtract(ItemType.COMMENTS);
 
   const attachmentsInWindow = includeTaskAttachments || includeCommentAttachments

@@ -1000,7 +1000,7 @@ describe('extractTaskWithSubtasks', () => {
     });
     const buffer = createEmptyBuffer();
     const adapter = createMockAdapter({ attachmentScope: {} });
-    adapter.shouldExtract.mockImplementation((type: string) => type !== ItemType.COMMENTS);
+    adapter.shouldExtract.mockImplementation((type: string) => type !== ItemType.COMMENTS && type !== ItemType.ATTACHMENTS);
 
     await extractTaskWithSubtasks(task as any, client, 'proj1', buffer, adapter, 0);
 
@@ -1711,6 +1711,22 @@ describe('extractGroups', () => {
 
     expect(mockGroupPush).toHaveBeenCalledTimes(2);
     expect(mockMembershipPush).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps an unrelated policy checkpoint when a team exceeds the group cache limit', async () => {
+    const adapter = createMockAdapter();
+    adapter.shouldExtract.mockImplementation((itemType: string) => itemType !== ItemType.GROUP_MEMBERSHIPS);
+    const teams = Array.from({ length: 1025 }, (_, index) => ({ gid: `team-${index}` }));
+    await extractGroups(createMockClient({ teamPages: [{ teams }] }), adapter);
+    const privatePolicy = { fingerprint: 'private-policy', emittedAtMs: Date.now(), groupKeys: [], applied: true };
+    adapter.state.lastEmittedAccessRules = privatePolicy;
+    mockGroupPush.mockClear();
+
+    await extractGroups(createMockClient({ teamPages: [{ teams }] }), adapter);
+
+    expect(mockGroupPush).toHaveBeenCalledTimes(1);
+    expect(mockGroupPush.mock.calls[0][0][0].id).toBe('team-1024');
+    expect(adapter.state.lastEmittedAccessRules).toBe(privatePolicy);
   });
 
   it('should skip teams without GID', async () => {
