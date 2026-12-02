@@ -1,4 +1,4 @@
-import { AirSyncErrorCode } from '@devrev/airsync-sdk';
+import { AirSyncErrorCode, SyncMode } from '@devrev/airsync-sdk';
 
 import { ItemType } from '@asana/constants';
 import { normalizeAsanaComment, normalizeAsanaTask } from '@asana/data-normalization';
@@ -33,6 +33,7 @@ describe('production error regressions', () => {
     const memberships = jest.fn();
     const adapter = {
       isTimeout: false, shouldExtract: () => true,
+      event: { payload: { event_context: { mode: SyncMode.INCREMENTAL, sync_unit_id: 'sync-unit' } } },
       state: { groups: { offset: '', total: 0 }, group_memberships: { total: 0 } },
       getRepo: (type: string) => ({ push: type === ItemType.GROUPS ? groups : memberships }),
     } as any;
@@ -60,10 +61,9 @@ describe('production error regressions', () => {
   });
 
   it('resumes completed teams after a soft timeout', async () => {
-    const { adapter, client, groups } = groupFixture();
-    client.getTeamMembershipsForTeam.mockImplementationOnce(async () => {
+    const { adapter, client, groups, memberships } = groupFixture();
+    memberships.mockImplementationOnce(() => {
       adapter.isTimeout = true;
-      return page([{ user: { gid: 'u1' } }]);
     });
     await extractGroups(client, adapter);
     adapter.isTimeout = false;
@@ -111,7 +111,7 @@ describe('production error regressions', () => {
       { gid: 'foreign', name: 'Foreign', type: 'text', text_value: 'omit' },
     ] };
     const buffer = { tasks: [], subtasks: [], comments: [], attachments: [], links: [] } as any;
-    const adapter = { shouldExtract: () => false, state: { taskFieldIds: ['known'] } };
+    const adapter = { shouldExtract: () => false, extractionScope: {}, state: { taskFieldIds: ['known'] } };
     await extractTaskWithSubtasks(task as any, {} as any, 'selected', buffer, adapter as any);
     const normalized = normalizeAsanaTask(buffer.tasks[0]);
     expect(normalized.data).toMatchObject({ section: 'selected-section', known: 'keep' });
@@ -123,7 +123,7 @@ describe('production error regressions', () => {
   it('does not import another project section when the selected project has none', async () => {
     const task = { gid: 'task', memberships: [{ project: { gid: 'other' }, section: { gid: 'other-section' } }] };
     const buffer = { tasks: [], subtasks: [], comments: [], attachments: [], links: [] } as any;
-    const adapter = { shouldExtract: () => false, state: {} };
+    const adapter = { shouldExtract: () => false, extractionScope: {}, state: {} };
     await extractTaskWithSubtasks(task as any, {} as any, 'selected', buffer, adapter as any);
     expect(normalizeAsanaTask(buffer.tasks[0]).data).toHaveProperty('section', null);
   });

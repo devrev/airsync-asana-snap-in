@@ -6,6 +6,8 @@ import { ItemType, LinkType, MAX_SUBTASK_DEPTH, StoryType } from '@asana/constan
 import {
   normalizeAsanaGroup,
   normalizeAsanaGroupMembership,
+  normalizeAsanaTag,
+  normalizeAsanaUser,
 } from '@asana/data-normalization';
 import type { AsanaAttachment, AsanaLink, AsanaStory, AsanaTask } from '@asana/types';
 import { describeAsanaError } from '@utils/asana-errors';
@@ -15,6 +17,8 @@ import {
   extractInlineAttachmentGids,
   stripAssetUrlsFromText,
 } from '@utils/attachment-helpers';
+import { forgetWorkspaceRecord, pruneWorkspaceRecordCheckpoints, pushWorkspaceRecords } from '@utils/incremental-records';
+import { policyGroupKey } from '@utils/policy-replay';
 import { serializeError } from '@utils/serialize-error';
 
 import { ExtractorState, initialState, TaskTraversalFrame } from '../functions/extraction/index';
@@ -39,6 +43,7 @@ export function prepareStateForExtraction(adapter: ExtractionAdapter<ExtractorSt
   }
 
   const { extract_from, extract_to, mode } = adapter.event.payload.event_context;
+  pruneWorkspaceRecordCheckpoints(adapter.state);
 
   if (mode === SyncMode.INCREMENTAL) {
     adapter.state.users = { ...initialState.users };
@@ -109,10 +114,7 @@ export async function extractUsers(asanaClient: AsanaClient, adapter: Extraction
     );
 
     const users = response.data?.data || [];
-    if (users.length > 0) {
-      await adapter.getRepo(ItemType.USERS)?.push(users);
-      adapter.state.users.total += users.length;
-    }
+    adapter.state.users.total += await pushWorkspaceRecords(adapter, ItemType.USERS, users.map(normalizeAsanaUser));
 
     offset = response.data?.next_page?.offset || '';
     adapter.state.users.offset = offset;
@@ -135,8 +137,7 @@ export async function extractTags(asanaClient: AsanaClient, adapter: ExtractionA
       () => (adapter.state.tags.offset = '')
     );
     const tags = response.data?.data || [];
-    await adapter.getRepo(ItemType.TAGS)?.push(tags);
-    adapter.state.tags.total += tags.length;
+    adapter.state.tags.total += await pushWorkspaceRecords(adapter, ItemType.TAGS, tags.map(normalizeAsanaTag));
     adapter.state.tags.offset = response.data?.next_page?.offset || '';
 
   } while (adapter.state.tags.offset);
@@ -180,15 +181,25 @@ export async function extractGroups(
       }
 
       const groupItem = normalizeAsanaGroup(team.gid, team.name ?? `Team ${team.gid}`, (team as unknown as { description?: string }).description);
-      const teamUserGids = adapter.shouldExtract(ItemType.GROUP_MEMBERSHIPS)
-        ? await fetchTeamMemberUserGids(team.gid, asanaClient) : [];
+      const includeMemberships = adapter.shouldExtract(ItemType.GROUP_MEMBERSHIPS);
+      const teamUserGids = includeMemberships
+        ? await fetchTeamMemberUserGids(team.gid, asanaClient, () => adapter.isTimeout) : [];
+      if (!teamUserGids) return;
 
-      await adapter.getRepo(ItemType.GROUPS)?.push([groupItem]);
-      adapter.state.groups.total += 1;
-      if (teamUserGids.length > 0) {
-        const groupMembershipItem = normalizeAsanaGroupMembership(team.gid, teamUserGids);
-        await adapter.getRepo(ItemType.GROUP_MEMBERSHIPS)?.push([groupMembershipItem]);
-        adapter.state.group_memberships.total += 1;
+      const groupsEmitted = await pushWorkspaceRecords(adapter, ItemType.GROUPS, [groupItem]);
+      adapter.state.groups.total += groupsEmitted;
+      const membershipItem = normalizeAsanaGroupMembership(team.gid, [...new Set(teamUserGids)].sort());
+
+      // The loader may recreate a missing DevRev group when it processes this row.
+      // Invalidate dependents even when their record types are out of scope.
+      if (groupsEmitted && adapter.state.lastEmittedAccessRules?.groupKeys?.includes(policyGroupKey(team.gid))) {
+        delete adapter.state.lastEmittedAccessRules;
+      }
+      if (groupsEmitted || (includeMemberships && !teamUserGids.length)) {
+        forgetWorkspaceRecord(adapter.state, ItemType.GROUP_MEMBERSHIPS, membershipItem.id);
+      }
+      if (teamUserGids.length) {
+        adapter.state.group_memberships.total += await pushWorkspaceRecords(adapter, ItemType.GROUP_MEMBERSHIPS, [membershipItem]);
       }
       adapter.state.groups.lastExtractedTeamIndex = index;
     }
@@ -209,21 +220,32 @@ export async function extractGroups(
  * Fetch all team memberships for a given team with pagination.
  * Returns the list of user GIDs in the team.
  */
-export async function fetchTeamMemberUserGids(teamGid: string, asanaClient: AsanaClient): Promise<string[]> {
+export async function fetchTeamMemberUserGids(
+  teamGid: string,
+  asanaClient: AsanaClient,
+  isTimeout: () => boolean = () => false
+): Promise<string[] | undefined> {
   const userGids: string[] = [];
   let offset = '';
 
   do {
+    if (isTimeout()) return;
     const response = await asanaClient.getTeamMembershipsForTeam(teamGid, {
       ...(offset ? { offset } : {}),
     });
-    const page = response.data?.data || [];
+    if (isTimeout()) return;
+    const page = response.data?.data;
+    if (!Array.isArray(page)) throw new Error('Asana returned an invalid team memberships page.');
     for (const membership of page) {
       if (membership.user?.gid) {
         userGids.push(membership.user.gid);
       }
     }
-    offset = response.data?.next_page?.offset || '';
+    const nextPage = response.data?.next_page;
+    if (nextPage != null && (typeof nextPage.offset !== 'string' || !nextPage.offset)) {
+      throw new Error('Asana returned an invalid team membership pagination offset.');
+    }
+    offset = nextPage?.offset ?? '';
   } while (offset);
 
   return userGids;
@@ -354,9 +376,28 @@ async function extractTaskRecord(
     }
   }
 
-  // Fetch comments when comments or attachments are in scope (attachments need
-  // comment text for inline attachment GID discovery).
-  if (adapter.shouldExtract(ItemType.COMMENTS) || adapter.shouldExtract(ItemType.ATTACHMENTS)) {
+  // SDK 2.3 preserves this platform field but does not include it in its scope type.
+  const scope: Record<string, { extract: boolean; extract_attachments?: boolean }> = adapter.extractionScope;
+  const taskType = depth === 0 ? ItemType.TASKS : ItemType.SUBTASKS;
+  const legacyAttachmentScope = adapter.shouldExtract(ItemType.ATTACHMENTS);
+  const includeTaskAttachments = (scope[taskType]?.extract_attachments ?? legacyAttachmentScope) === true;
+  const includeCommentAttachments = (scope[ItemType.COMMENTS]?.extract_attachments ?? legacyAttachmentScope) === true;
+  const includeComments = adapter.shouldExtract(ItemType.COMMENTS);
+
+  const attachmentsInWindow = includeTaskAttachments || includeCommentAttachments
+    ? (task.attachments ?? []).filter(({ download_url, created_at }) => {
+      if (!download_url) return false;
+      if (extractFrom && !(created_at && created_at >= extractFrom)) return false;
+      if (extractTo && created_at && created_at > extractTo) return false;
+      return true;
+    })
+    : [];
+  // Asana updates the owning task's modified_at when it creates a story.
+  const taskModifiedBeforeWindow = extractFrom && task.modified_at &&
+    Date.parse(task.modified_at) < Date.parse(extractFrom);
+
+  // In-window files can still require stories to resolve their comment owner.
+  if ((includeComments && !taskModifiedBeforeWindow) || attachmentsInWindow.length > 0) {
     const comments = await fetchCommentsForTask(task.gid ?? '', asanaClient);
     const inlineAttachmentGids = extractInlineAttachmentGids(task.html_notes);
 
@@ -388,16 +429,15 @@ async function extractTaskRecord(
       }
     }
 
-    if (adapter.shouldExtract(ItemType.ATTACHMENTS)) {
-      const attachments = extractAttachmentsFromTask(task, inlineAttachmentGids, attachmentToCommentMap).filter(
-        (attachment) => !!attachment.download_url
+    if (attachmentsInWindow.length > 0) {
+      const attachments = extractAttachmentsFromTask(
+        { ...task, attachments: attachmentsInWindow },
+        inlineAttachmentGids,
+        attachmentToCommentMap
       );
-
       const filteredAttachments = attachments.filter((attachment) => {
-        const createdAt = attachment.created_at;
-        if (extractFrom && !(createdAt && createdAt >= extractFrom)) return false;
-        if (extractTo && createdAt && createdAt > extractTo) return false;
-        return true;
+        const ownedByComment = attachmentToCommentMap.has(attachment.gid ?? '');
+        return ownedByComment ? includeCommentAttachments : includeTaskAttachments;
       });
 
       // Incremental only: an initial sync has no mappings, so every lookup would be missing.
@@ -410,7 +450,7 @@ async function extractTaskRecord(
       }
     }
 
-    if (adapter.shouldExtract(ItemType.COMMENTS)) {
+    if (includeComments) {
       const filteredComments = comments.filter((comment) => {
         if (comment.gid && attachmentCommentGids.has(comment.gid)) {
           const createdAt = comment.created_at;

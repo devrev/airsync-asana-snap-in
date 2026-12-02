@@ -23,7 +23,7 @@ This document describes the AirSync connector for [Asana](https://asana.com/), e
 
 # 2. Technical Design
 
-Runtime dependency: `@devrev/airsync-sdk` 2.3.0-beta.0.
+Runtime dependencies include `@devrev/airsync-sdk` 2.3.0 and Axios 1.21.1.
 
 ## 2.1 Authentication
 
@@ -182,6 +182,10 @@ Groups (teams) are forward-only (no reverse sync).
 
 Group memberships are forward-only.
 
+Ordinary incremental runs list all applicable workspace users, tags, groups, and group memberships. Before upload, the connector compares each normalized record's ID and content with its last emission. Generated timestamps and member ordering do not affect the comparison. State stores at most 1,024 hashed checkpoints per record type. Uncached records still upload, while a cached record refreshes on the next sync after the sync unit's staggered 20–24 hour interval. Initial syncs and explicit backfills upload every selected record. The SDK uploads rows before persisting fingerprints and cursors together. Checkpoints confirm extraction output only, so a failed load can persist until a refresh succeeds. Team membership records retain the add-only mapping and do not revoke members removed in Asana.
+
+When a group is uploaded, its membership record and any project policy that references it are eligible to upload again. The loader can recreate a missing destination group, so those dependent records must be able to resolve to the new destination ID.
+
 ### 2.2.10 Access Rule Field Mapping (project_memberships -> unified_authorization_policy)
 
 | DevRev Field       | Asana Field        | Transformation       | Forward | Reverse |
@@ -190,7 +194,11 @@ Group memberships are forward-only.
 | `groups`           | `permission_groups`| `use_directly`       | Yes     | No      |
 | `object_access`    | `object_access`    | `make_object_access` | Yes     | No      |
 
-Access rules are derived from Asana project memberships. Each distinct access level (`admin`, `editor`, `commenter`, `viewer`) produces a separate access rule record. Commenter access is split into two rules: one for tasks/subtasks (read-only) and one for comments (create + read). For `public_to_workspace` projects, all workspace users are added as viewers.
+Access rules are derived from Asana project memberships. Each distinct access level (`admin`, `editor`, `commenter`, `viewer`) produces a separate access rule record. Commenters get read access to tasks and subtasks, and comments inherit their parent's access. For `public_to_workspace` projects, workspace users and teams are added as viewers.
+
+Access rules have their own extraction step after tasks, scope check, and completion state. A timeout or rate limit saves the next cursor and stores completed pages in a private SDK artifact. The next invocation resumes at the saved cursor. An expired cursor or changed privacy setting restarts the whole scan so stale pages cannot enter the replacement. Missing visibility or malformed pages fail extraction before a replacement snapshot can be emitted.
+
+Incremental runs still read project visibility and all applicable membership pages. The connector sorts and deduplicates principals and fingerprints the complete normalized policy set without generated timestamps. Before suppressing an unchanged policy, it requires the exact emitting run to have completed with the expected number of applied authorization policies and no reported errors. An absent or unreadable report, including on installations without the optional history permission, keeps replay enabled on the next eligible run. Confirmed snapshots refresh after a staggered 20–24 hour interval to cover unreported drift. Initial syncs and explicit backfills emit every nonempty snapshot. The checkpoint also bounds hashed group dependencies to 1,024 entries. Policies with more referenced groups remain eligible to replay. If the source set is empty, the connector clears its checkpoint and emits no policy artifact. Existing grants can remain because the loader does not support an empty unified policy replacement.
 
 ## 2.3 Endpoints
 
@@ -326,9 +334,13 @@ Data extraction (`data-extraction.ts`) uses a **buffer-and-flush** pattern to en
 
 **Time-scoped extraction:** The platform provides `extract_from` and `extract_to` on `adapter.event.payload.event_context`. Tasks use `extract_from` as the Asana API's `modified_since` parameter (lower bound); `extract_to` is applied client-side (upper bound) since Asana has no `modified_before` parameter. Subtasks are filtered by `created_at` and `modified_at` against both bounds. Comments and attachments are filtered by `created_at` against both bounds. The `prepareStateForExtraction` function resets entity progress on incremental syncs; time bounds are read directly from the event (not stored in state).
 
+For bounded extraction, Asana updates a task's `modified_at` when a story is created. The connector skips story requests for tasks whose own valid `modified_at` is before `extract_from`, unless a downloadable in-window attachment needs comment ownership resolved. It still visits subtasks independently so changes to a descendant are discovered through unchanged ancestors.
+
 ## 2.7 Attachments Handling
 
 Attachments are extracted from task properties during data extraction. Each task includes an `attachments` array with `download_url` and `name` (requested via opt_fields). The normalized attachment contains: `id` (GID), `url` (download_url), `file_name` (name), `parent_id`, and `inline` flag.
+
+The connector collects file descriptors according to the owning record type's `extract_attachments` flag. An explicit false skips files independently of record extraction. An absent parent flag uses the SDK's legacy attachment selection. The SDK uses the `attachments` repository to pass descriptors to the streaming worker.
 
 **Inline attachments:** The connector identifies inline images by scanning `html_notes` (task descriptions) and `html_text` (comments) for `<img>` tags with `data-asana-type="attachment"`. These are marked with `inline: true`. Comment-attached images are mapped to their parent comment GID rather than the task GID.
 
@@ -391,7 +403,8 @@ Loading (DevRev -> Asana) is implemented for tasks, subtasks, comments, links, a
 | `code/src/utils/rich-text-helpers.ts`                    | `serializeToAsanaHtml`, `serializeToPlainText` — rich text to Asana HTML |
 | `code/src/utils/loading-helpers.ts`                      | `handleLoadingError` (429 → delay), `resolveExternalId` (DevRev ID → Asana GID via mappers), `resolveRef` (reference object → Asana GID), `extractExternalIdFromRef` (extract external ID from SDK reference objects) |
 | `code/src/utils/field-extraction-helpers.ts`             | `toTimestamp`, `toDateOnly`, `extractCustomFields`, `extractSectionFromMemberships` — pure data transformation utilities |
-| `code/src/utils/permissions-helpers.ts`                  | `extractPermissions` — fetches project memberships, groups by access level, produces access rule records. Groups and group memberships completed state is also set here. |
+| `code/src/utils/permissions-helpers.ts`                  | `extractPermissions` — reads project grants, validates the complete listing, and emits or defers the access rule snapshot. |
+| `code/src/utils/incremental-records.ts`                  | Filters unchanged workspace records and bounds persisted upload checkpoints. |
 | `code/src/functions/loading/index.ts`                    | Loading orchestrator — defines `LoaderState`, calls `spawn()`        |
 | `code/src/functions/loading/workers/load-data.ts`        | Task, subtask, comment, and link create/update via `adapter.loadItemTypes()` |
 | `code/src/functions/loading/workers/load-attachments.ts` | Attachment download and upload via `adapter.loadAttachments()`       |
@@ -418,3 +431,5 @@ Upgrade between runs after v1 workers finish. Once v2 persists state, rollback r
 ### Migration integration verification
 
 `code/src/sdk-migration.integration.test.ts` exercises the installed SDK and connector workers in real worker threads, with both platform and Asana HTTP endpoints served locally. It covers transient 5xx retries and request parameters; metadata failure short-circuiting; metadata timeout defaults; 429 delay seconds and the 60-second fallback; ESU retry hints; flat v1 state conversion; data timeout and continuation from the persisted next-page offset; mapper records, 404/null and HTTP failures; and real loader create/update/429/error outcomes. Each worker invocation must produce exactly one platform callback. These tests require no live credentials and run with the standard Jest suite.
+
+`code/src/utils/policy-replay.test.ts` runs in the Jest process so coverage includes exact-run confirmation and the replay decisions for incomplete, failed, or unavailable loader reports.

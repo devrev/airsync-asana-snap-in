@@ -157,6 +157,70 @@ describe('data-extraction worker', () => {
       expect(taskResult).toEqual({ status: 'success' });
     });
 
+    it('resumes pending permissions after tasks have completed', async () => {
+      const adapter = createMockAdapter({ tasks: { ...initialState.tasks, completed: true } });
+
+      const result = await taskFn({ adapter });
+
+      expect(mockExtractTasks).not.toHaveBeenCalled();
+      expect(mockExtractPermissions).toHaveBeenCalledWith(expect.anything(), adapter);
+      expect(result).toEqual({ status: 'success' });
+    });
+
+    it('does not re-extract completed permissions on continuation', async () => {
+      const adapter = createMockAdapter({ access_rules: { completed: true, total: 1 } });
+
+      expect(await taskFn({ adapter })).toEqual({ status: 'success' });
+      expect(mockExtractPermissions).not.toHaveBeenCalled();
+    });
+
+    it('extracts permissions independently when tasks are out of scope', async () => {
+      const adapter = createMockAdapter();
+      adapter.shouldExtract.mockImplementation((type: string) => type !== 'tasks');
+
+      await taskFn({ adapter });
+
+      expect(mockExtractTasks).not.toHaveBeenCalled();
+      expect(mockExtractPermissions).toHaveBeenCalled();
+    });
+
+    it('returns progress and retries permissions after a timeout', async () => {
+      const adapter = createMockAdapter();
+      mockExtractPermissions.mockImplementationOnce(async () => {
+        adapter.isTimeout = true;
+      });
+
+      expect(await taskFn({ adapter })).toEqual({ status: 'progress' });
+      expect(adapter.state.tasks.completed).toBe(true);
+      adapter.isTimeout = false;
+      expect(await taskFn({ adapter })).toEqual({ status: 'success' });
+      expect(mockExtractTasks).toHaveBeenCalledTimes(1);
+      expect(mockExtractPermissions).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns delay and retries permissions after a rate limit', async () => {
+      const adapter = createMockAdapter();
+      mockExtractPermissions.mockRejectedValueOnce(new Error('rate limited'));
+      mockHandleExtractionError.mockReturnValue({ delay: 60 });
+
+      expect(await taskFn({ adapter })).toEqual({ status: 'delay', delaySeconds: 60 });
+      expect(await taskFn({ adapter })).toEqual({ status: 'success' });
+      expect(mockExtractTasks).toHaveBeenCalledTimes(1);
+      expect(mockExtractPermissions).toHaveBeenCalledTimes(2);
+    });
+
+    it('reports a permission extraction error without marking it complete', async () => {
+      const adapter = createMockAdapter();
+      mockExtractPermissions.mockRejectedValueOnce(new Error('permission read failed'));
+      mockHandleExtractionError.mockReturnValue({ error: { message: 'permission read failed' } });
+
+      expect(await taskFn({ adapter })).toEqual({ status: 'error', error: { message: 'permission read failed' } });
+      expect(adapter.state.access_rules.completed).toBe(false);
+      expect(await taskFn({ adapter })).toEqual({ status: 'success' });
+      expect(mockExtractTasks).toHaveBeenCalledTimes(1);
+      expect(mockExtractPermissions).toHaveBeenCalledTimes(2);
+    });
+
     it('should skip all extractions and still return success when no item types are in scope', async () => {
       const adapter = createMockAdapter();
       adapter.shouldExtract.mockReturnValue(false);

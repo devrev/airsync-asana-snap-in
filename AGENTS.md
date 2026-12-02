@@ -4,7 +4,7 @@
 
 DevRev AirSync connector for Asana. Supports bidirectional synchronization: extraction (Asana → DevRev) of tasks, subtasks, users, tags, comments, attachments, links, groups (teams), group memberships, and access rules (project permissions), and loading (DevRev → Asana) of tasks, subtasks, comments, links, and attachments. Supports initial, incremental, and time-scoped syncs.
 
-Runs as a **snap-in** (plug-in) on AWS Lambda using `@devrev/airsync-sdk` 2.3.0-beta.0. Each sync operates on an **Asana Project** as its sync unit, selected by the user from their workspace.
+Runs as a **snap-in** (plug-in) on AWS Lambda using `@devrev/airsync-sdk` 2.3.0. Each sync operates on an **Asana Project** as its sync unit, selected by the user from their workspace.
 
 ## Key Concepts
 
@@ -69,6 +69,10 @@ flowchart LR
 2. **Extraction orchestrator**: `extraction/index.ts` iterates over events and calls `spawn()` from the SDK, passing `initialState`, `initialDomainMapping`, and `baseWorkerPath`. The SDK routes to the correct worker file based on the event type.
 3. **Workers**: Extraction workers register with `processExtractionTask()` and loading workers with `processLoadingTask()`. Their task receives a phase-specific adapter and returns a `TaskResult` with success, progress, delay, or error status. The SDK handles event emission and timeout defaults. Extraction adapters expose repos and attachment streaming; loading adapters expose item and attachment loading.
 4. **Data flow**: Data fetched from Asana is normalized (Asana format to DevRev format) and pushed to repos via `adapter.getRepo(itemType)?.push(items)`. The SDK uploads repo contents as JSONL artifacts to the AirSync platform.
+
+During data extraction, attachment descriptors follow the owning task, subtask, or comment type's `extract_attachments` flag in the platform extraction scope. An absent parent flag uses the SDK's legacy attachment selection, including its initial-state fallback. The `attachments` repository queues those descriptors for the streaming worker.
+
+When extraction has a lower time bound, a task's story request can be skipped if its own `modified_at` predates the window and it has no eligible in-window file needing owner resolution. Each descendant is evaluated independently.
 
 ## Repository Structure
 
@@ -166,6 +170,7 @@ airsync-asana-snap-in/
 | `code/src/utils/field-extraction-helpers.ts` | Pure data transformation: `toTimestamp`, `toDateOnly`, `extractCustomFields`, `extractSectionFromMemberships` |
 | `code/src/utils/attachment-helpers.ts` | Attachment text parsing: `extractInlineAttachmentGids`, `extractAttachmentGidFromCommentText`, `stripAssetUrlsFromText`, `extractAttachmentsFromTask` |
 | `code/src/utils/permissions-helpers.ts` | `extractPermissions` — fetches project memberships and produces access rule records per access level |
+| `code/src/utils/incremental-records.ts` | Upload filtering and bounded per-record checkpoints for users, tags, groups and group memberships |
 | `code/src/utils/metadata-helpers.ts` | Metadata enrichment: custom field type mapping, section fetching, stage diagram building |
 | `code/src/utils/external-sync-units-helpers.ts` | Project listing and ESU construction with task counts |
 | `code/src/utils/rich-text-helpers.ts` | Bidirectional rich text conversion: `parseAsanaRichText` (Asana HTML → AirSync rich text for extraction), `serializeToAsanaHtml` and `serializeToPlainText` (AirSync rich text → Asana HTML/plain text for loading) |
@@ -179,6 +184,8 @@ State persists across Lambda invocations via the SDK. The connector defines `Ext
 
 ```typescript
 interface ExtractorState {
+  lastEmittedAccessRules?: { fingerprint: string; emittedAtMs: number };
+  workspaceRecordCheckpoints?: WorkspaceRecordCheckpoints;
   users:             { completed: boolean; offset: string; total: number };
   tasks:             { completed: boolean; offset: string; total: number; lastExtractedTaskIndex: number };
   tags:              { completed: boolean; offset: string; total: number };
@@ -188,7 +195,7 @@ interface ExtractorState {
   links:             { completed: boolean; total: number };
   groups:            { completed: boolean; offset: string; total: number };
   group_memberships: { completed: boolean; total: number };
-  access_rules:      { completed: boolean; total: number };
+  access_rules:      { completed: boolean; total: number; scan?: PermissionScan };
 }
 ```
 
@@ -198,6 +205,12 @@ interface ExtractorState {
 - **`lastExtractedTaskIndex`**: Index within a page of tasks for resuming after timeout mid-page.
 
 The SDK persists connector state automatically when it sends the task response; SDK bookkeeping is stored separately. Upgrade between runs after v1 workers finish. Once v2 persists state, rollback requires a verified saved v1 state with the v1 connector, or explicit reset/reinitialization and reimport; draining alone does not restore v1 compatibility. On the next invocation, state is restored so extraction can resume. The `prepareStateForExtraction` function in `data-helpers.ts` resets entity progress for incremental syncs. Time-scoped extraction bounds (`extract_from` and `extract_to`) are read directly from `adapter.event.payload.event_context` — they are not stored in state.
+
+Access rules are extracted as a separate step after tasks, with their own scope and completion check. On timeout or rate limit, the connector saves the next cursor and spill artifact IDs for fully read pages. A continuation resumes that scan without rerunning completed tasks. Expired pagination or changed project visibility restarts the snapshot. Malformed pages fail the step before any replacement is written.
+
+The access-rule fingerprint, emission time, and run identity persist across incremental runs. Each run still reads the source grants. An ordinary incremental run suppresses an unchanged snapshot only after the exact previous run reports full policy application without reported errors, and only until the staggered 20–24 hour refresh interval expires. Failed, missing, or unreadable results keep the snapshot eligible for replay on the next run. Initial syncs and explicit backfills emit the full nonempty snapshot. An empty set invalidates the fingerprint, and existing grants can remain because AirSync does not support an empty unified policy replacement snapshot.
+
+Ordinary incremental runs still list users, tags, groups and group memberships, but only upload changed, new, or due-for-refresh records and dependents of groups being uploaded. A group upload invalidates its membership checkpoint and any policy checkpoint that references the group. The connector keeps up to 1,024 hashed record checkpoints per type and refreshes each after the sync unit's staggered 20–24 hour interval. Uncached records always upload. Initial syncs and explicit backfills still send every selected record. Membership records remain add-only, and a timeout mid-team leaves that team pending.
 
 ## Asana API and Error Handling
 
@@ -234,7 +247,7 @@ All commands run from the `code/` directory unless otherwise noted.
 
 ### Dependency security
 
-Run `snyk test --dev` for the complete dependency tree and `snyk test` for production dependencies. The lockfile pins patched Handlebars and qs releases. A scoped `get-uri` override selects `basic-ftp` 6.2.1+ to fix its FTP response parsing ReDoS; FTP download and cache compatibility were verified against a local server. Keep the override until `get-uri` accepts a patched release itself.
+Run `snyk test --dev` for the complete dependency tree and `snyk test` for production dependencies. The lockfile pins patched Handlebars, qs, and cross-spawn releases. npm overrides select patched glob and minimatch releases for development tools whose declared ranges still resolve to affected versions. The scoped `get-uri` override selects `basic-ftp` 6.2.4 or newer. Remove these overrides when the parent packages resolve patched versions themselves.
 
 ### Path Aliases
 
@@ -252,6 +265,7 @@ These are resolved at build time by `tsc-alias` and mapped in `jest.config.js` f
 - **Framework**: Jest with `ts-jest` preset, path aliases mapped in `jest.config.js`.
 - **Coverage reporting**: Jest uses V8 coverage to produce valid source paths with `ts-jest`. `.github/workflows/ci.yml` uploads `code/coverage/lcov.info` to Coveralls on pull requests and pushes to `main`, using `GITHUB_TOKEN` and `code` as the source base path. Enable `devrev/airsync-asana-snap-in` in the Coveralls GitHub integration before expecting reports and PR checks. The README badge displays coverage for `main`.
 - **SDK migration integration**: `code/src/sdk-migration.integration.test.ts` runs real worker threads and SDK callbacks against local HTTP servers. It checks retries, metadata failures, rate-limit seconds, timeout state/resume, mapper null/error handling and reverse-sync create/update. Only the Asana base URL is redirected; no credentials or live system access are needed.
+- **Policy replay coverage**: `code/src/utils/policy-replay.test.ts` tests the loader confirmation decision in the Jest process with a mocked sync-history request.
 - **Local integration testing**: Set `AIRSYNC_LOCAL_DEVELOPMENT=1` to enable SDK local logging and artifact copies. The local runner has a direct `@devrev/typescript-sdk` development dependency. Test server in `code/test/` (Express on port 8000) simulates the AirSync platform for local development with ngrok.
 
 ## Important Constraints and Gotchas
