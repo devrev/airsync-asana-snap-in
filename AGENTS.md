@@ -249,6 +249,10 @@ All commands run from the `code/` directory unless otherwise noted.
 
 Run `snyk test --dev` for the complete dependency tree and `snyk test` for production dependencies. The lockfile pins patched Handlebars, qs, and cross-spawn releases. npm overrides select patched glob and minimatch releases for development tools whose declared ranges still resolve to affected versions. The scoped `get-uri` override selects `basic-ftp` 6.2.4 or newer. Remove these overrides when the parent packages resolve patched versions themselves.
 
+### Marketplace workflows
+
+`.github/workflows/create-marketplace-submission.yml` submits to DEV after a PR labeled `marketplace-submission` merges into `main`. `.github/workflows/promote-marketplace-submission.yml` handles `/promote dev`, `/promote qa`, and `/promote prod` on merged PRs. Both call `.github/workflows/submit-marketplace.yml` to package the merge commit and submit it. See [marketplace release setup](docs/tdd.md#marketplace-release-workflows) for credentials and configuration.
+
 ### Path Aliases
 
 The project uses TypeScript path aliases configured in `tsconfig.json`:
