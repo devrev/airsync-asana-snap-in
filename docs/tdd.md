@@ -433,3 +433,13 @@ Upgrade between runs after v1 workers finish. Once v2 persists state, rollback r
 `code/src/sdk-migration.integration.test.ts` exercises the installed SDK and connector workers in real worker threads, with both platform and Asana HTTP endpoints served locally. It covers transient 5xx retries and request parameters; metadata failure short-circuiting; metadata timeout defaults; 429 delay seconds and the 60-second fallback; ESU retry hints; flat v1 state conversion; data timeout and continuation from the persisted next-page offset; mapper records, 404/null and HTTP failures; and real loader create/update/429/error outcomes. Each worker invocation must produce exactly one platform callback. These tests require no live credentials and run with the standard Jest suite.
 
 `code/src/utils/policy-replay.test.ts` runs in the Jest process so coverage includes exact-run confirmation and the replay decisions for incomplete, failed, or unavailable loader reports.
+
+### Marketplace release workflows
+
+Label a pull request `marketplace-submission` before merging it into `main` to create a DEV submission. A user with repository write access can comment `/promote dev`, `/promote qa`, or `/promote prod` on a PR merged into `main`. The shared workflow packages the PR's merge commit and links the submission in the PR and job summary. Review and publication continue in the DevRev developer console.
+
+Configure these GitHub Actions secrets before running the workflows.
+
+- `DEVREV_DEV_PAT`, `DEVREV_QA_PAT`, and `DEVREV_PROD_PAT` hold the publisher credentials for their respective environments.
+- `READ_GITHUB_ACTIONS_RELEASES` grants read access to the release assets in `devrev/github-actions`. The workflow verifies the downloaded binary against the pinned SHA-256 digest.
+- `MARKETPLACE_CONFIG` holds the contents of the deployer's `marketplace.yaml`. Its `dev`, `qa`, and `prod` entries specify the existing Asana listing slug, snap-in package slug, and `asana-oauth-secret` developer connection for each environment. GitHub writes the file to the runner for the submission step.

@@ -1,0 +1,25 @@
+name: Create marketplace submission
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  create-marketplace-submission:
+    if: >-
+      github.repository == 'devrev/airsync-asana-snap-in' &&
+      github.event.pull_request.merged &&
+      contains(github.event.pull_request.labels.*.name, 'marketplace-submission')
+    uses: ./.github/workflows/submit-marketplace.yml
+    with:
+      pr-number: ${{ github.event.pull_request.number }}
+      target: DEV
+    secrets:
+      devrev-pat: ${{ secrets.DEVREV_DEV_PAT }}
+      marketplace-config: ${{ secrets.MARKETPLACE_CONFIG }}
+      release-token: ${{ secrets.READ_GITHUB_ACTIONS_RELEASES }}

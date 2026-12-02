@@ -1,0 +1,24 @@
+name: Promote marketplace submission
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  promote-marketplace-submission:
+    if: >-
+      github.repository == 'devrev/airsync-asana-snap-in' &&
+      github.event.issue.pull_request &&
+      contains(fromJSON('["/promote dev", "/promote qa", "/promote prod"]'), github.event.comment.body)
+    uses: ./.github/workflows/submit-marketplace.yml
+    with:
+      pr-number: ${{ github.event.issue.number }}
+      target: ${{ fromJSON('{"/promote dev":"DEV","/promote qa":"QA","/promote prod":"PROD"}')[github.event.comment.body] }}
+    secrets:
+      devrev-pat: ${{ secrets[format('DEVREV_{0}_PAT', fromJSON('{"/promote dev":"DEV","/promote qa":"QA","/promote prod":"PROD"}')[github.event.comment.body])] }}
+      marketplace-config: ${{ secrets.MARKETPLACE_CONFIG }}
+      release-token: ${{ secrets.READ_GITHUB_ACTIONS_RELEASES }}
