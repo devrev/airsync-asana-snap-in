@@ -265,6 +265,7 @@ These are resolved at build time by `tsc-alias` and mapped in `jest.config.js` f
 - **Framework**: Jest with `ts-jest` preset, path aliases mapped in `jest.config.js`.
 - **Coverage reporting**: Jest uses V8 coverage to produce valid source paths with `ts-jest`. `.github/workflows/ci.yml` uploads `code/coverage/lcov.info` to Coveralls on pull requests and pushes to `main`, using `GITHUB_TOKEN` and `code` as the source base path. Enable `devrev/airsync-asana-snap-in` in the Coveralls GitHub integration before expecting reports and PR checks. The README badge displays coverage for `main`.
 - **SDK migration integration**: `code/src/sdk-migration.integration.test.ts` runs real worker threads and SDK callbacks against local HTTP servers. It checks retries, metadata failures, rate-limit seconds, timeout state/resume, mapper null/error handling and reverse-sync create/update. Only the Asana base URL is redirected; no credentials or live system access are needed.
+- **Policy replay coverage**: `code/src/utils/policy-replay.test.ts` tests the loader confirmation decision in the Jest process with a mocked sync-history request.
 - **Local integration testing**: Set `AIRSYNC_LOCAL_DEVELOPMENT=1` to enable SDK local logging and artifact copies. The local runner has a direct `@devrev/typescript-sdk` development dependency. Test server in `code/test/` (Express on port 8000) simulates the AirSync platform for local development with ngrok.
 
 ## Important Constraints and Gotchas
