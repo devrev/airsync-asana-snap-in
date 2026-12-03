@@ -268,6 +268,8 @@ These are resolved at build time by `tsc-alias` and mapped in `jest.config.js` f
 
 ## Testing
 
+Workspace routing tests exercise discovery and write guards in Jest, with additional end-to-end worker scenarios against the real SDK and a mock Asana HTTP server.
+
 - **Tests**: 21 test files in `code/src/**/*.test.ts` covering API client, data normalization, data denormalization, data helpers, attachment helpers, field extraction helpers, metadata helpers, permissions helpers, rich text helpers, external sync units helpers, error serialization, loading helpers, loading orchestrator, load data worker, load attachments worker, and extraction workers (ESU, metadata, data, attachments).
 - **Framework**: Jest with `ts-jest` preset, path aliases mapped in `jest.config.js`.
 - **Coverage reporting**: Jest uses V8 coverage to produce valid source paths with `ts-jest`. `.github/workflows/ci.yml` uploads `code/coverage/lcov.info` to Coveralls on pull requests and pushes to `main`, using `GITHUB_TOKEN` and `code` as the source base path. Enable `devrev/airsync-asana-snap-in` in the Coveralls GitHub integration before expecting reports and PR checks. The README badge displays coverage for `main`.

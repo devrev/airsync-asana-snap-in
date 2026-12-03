@@ -42,6 +42,15 @@ describe('attachments-extraction worker', () => {
   });
 
   describe('task', () => {
+    it('stops workspace extraction before reading attachment records', async () => {
+      const adapter = createMockAdapter();
+      adapter.event = { payload: { event_context: { import_slug: 'airdrop-asana-workspace' } } };
+
+      await expect(taskFn({ adapter })).resolves.toMatchObject({ status: 'error' });
+      expect(adapter.streamAttachments).not.toHaveBeenCalled();
+      expect(MockAsanaClient).not.toHaveBeenCalled();
+    });
+
     it('should call streamAttachments with stream function and batchSize 10', async () => {
       const adapter = createMockAdapter();
       await taskFn({ adapter });

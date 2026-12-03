@@ -4,6 +4,8 @@ import { AsanaClient } from '@asana/api-client';
 import { denormalizeComment, denormalizeLink, denormalizeTask } from '@asana/data-denormalization';
 import { handleLoadingError, resolveExternalId, resolveRef } from '@utils/loading-helpers';
 
+import { resolveDefaultReverseProject } from '../default-reverse-project';
+
 jest.mock('@devrev/airsync-sdk', () => ({
   ...jest.requireActual('@devrev/airsync-sdk'),
   processLoadingTask: jest.fn(),
@@ -11,6 +13,7 @@ jest.mock('@devrev/airsync-sdk', () => ({
 jest.mock('@asana/api-client');
 jest.mock('@asana/data-denormalization');
 jest.mock('@utils/loading-helpers');
+jest.mock('../default-reverse-project');
 
 const mockProcessTask = processLoadingTask as jest.Mock;
 const mockDenormalizeTask = denormalizeTask as jest.Mock;
@@ -200,6 +203,75 @@ describe('load-data worker', () => {
 
       expect(result.status).toBe('error');
       expect(result.error.message).toContain('No external ID');
+    });
+  });
+
+  describe('workspace reverse loading', () => {
+    function setup() {
+      const adapter = createMockAdapter();
+      adapter.event.payload.event_context.import_slug = 'airdrop-asana-workspace';
+      adapter.event.payload.event_context.external_sync_unit_id = 'workspace-1';
+      const getWorkspace = jest.fn().mockResolvedValue({ data: { data: { gid: 'workspace-1', is_organization: true } } });
+      jest.mocked(AsanaClient).mockImplementation(() => ({
+        ...mockAsanaClient, workspaceId: 'workspace-1', projectId: 'workspace-1', getWorkspace,
+      }) as unknown as AsanaClient);
+      const params = { mappers: {}, event: adapter.event, item: { id: { devrev: 'issue-1', external: '789' }, data: {} } };
+      return { adapter, params, getWorkspace };
+    }
+
+    it('reuses one default project lookup on new tasks and does not assign a section from another project', async () => {
+      const { adapter, params, getWorkspace } = setup();
+      jest.mocked(resolveDefaultReverseProject).mockResolvedValueOnce('567');
+      mockDenormalizeTask.mockResolvedValue({ createRequest: { data: {} }, sectionGid: '678' });
+      mockAsanaClient.createTask.mockResolvedValue({ data: { data: { gid: '789' } } });
+      await taskFn({ adapter });
+      const { itemTypesToLoad: [tasks] } = adapter.loadItemTypes.mock.calls[0][0];
+
+      await expect(tasks.create(params)).resolves.toMatchObject({ status: 'success' });
+      await expect(tasks.create(params)).resolves.toMatchObject({ status: 'success' });
+      expect(resolveDefaultReverseProject).toHaveBeenCalledTimes(1);
+      expect(getWorkspace).toHaveBeenCalledTimes(1);
+      expect(mockAsanaClient.getProject).not.toHaveBeenCalled();
+      expect(mockAsanaClient.createTask).toHaveBeenNthCalledWith(2, { data: { projects: ['567'] } });
+      expect(mockAsanaClient.addTaskToSection).not.toHaveBeenCalled();
+    });
+
+    it('returns progress without creating a task when the project lookup pauses', async () => {
+      const { adapter, params } = setup();
+      jest.mocked(resolveDefaultReverseProject).mockResolvedValueOnce(undefined);
+      adapter.loadItemTypes.mockImplementation(async ({ itemTypesToLoad: [tasks] }: any) => {
+        await expect(tasks.create(params)).rejects.toThrow('Paused while resolving');
+        return { status: 'error', error: { message: 'SDK caught the interrupted create' } };
+      });
+
+      await expect(taskFn({ adapter })).resolves.toEqual({ status: 'progress' });
+      expect(mockAsanaClient.createTask).not.toHaveBeenCalled();
+    });
+
+    it.each(['error', 'delay'] as const)('leaves a workspace create pending for a destination %s', async (status) => {
+      const { adapter, params } = setup();
+      const result = status === 'delay' ? { status, delaySeconds: 30 } : { status, error: { message: 'Project inaccessible' } };
+      jest.mocked(resolveDefaultReverseProject).mockRejectedValueOnce(new Error('Project inaccessible'));
+      mockHandleLoadingError.mockReturnValueOnce(result);
+      await taskFn({ adapter });
+      const { itemTypesToLoad: [tasks] } = adapter.loadItemTypes.mock.calls[0][0];
+
+      if (status === 'delay') await expect(tasks.create(params)).resolves.toEqual(result);
+      else await expect(tasks.create(params)).rejects.toThrow('Project inaccessible');
+      expect(mockAsanaClient.createTask).not.toHaveBeenCalled();
+    });
+
+    it('does not create a workspace subtask as a standalone task when its parent is unknown', async () => {
+      const { adapter, params } = setup();
+      mockDenormalizeTask.mockResolvedValue({ createRequest: { data: {} } });
+      await taskFn({ adapter });
+      const { itemTypesToLoad: [, subtasks] } = adapter.loadItemTypes.mock.calls[0][0];
+
+      await expect(subtasks.create(params)).resolves.toMatchObject({
+        status: 'error', error: { message: expect.stringContaining('requires a mapped parent task') },
+      });
+      expect(mockAsanaClient.createTask).not.toHaveBeenCalled();
+      expect(resolveDefaultReverseProject).not.toHaveBeenCalled();
     });
   });
 

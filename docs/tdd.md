@@ -373,6 +373,8 @@ Asana provides task descriptions and comments as HTML (`html_notes`, `html_text`
 
 Jest generates `code/coverage/lcov.info` during `npm test` and enforces the configured 80% global coverage thresholds. It uses the V8 coverage provider so `ts-jest` source maps resolve to valid source paths in the LCOV report. After lint, tests, and build pass, `.github/workflows/ci.yml` uploads this report to Coveralls for pull requests and pushes to `main`. The upload uses the workflow's `GITHUB_TOKEN` and `code` as its source base path so LCOV entries resolve to repository files.
 
+The workspace regression tests exercise the mapping entry points, name lookup, and worker guards in the Jest process. The HTTP integration suite launches a separate SDK worker thread to verify the resulting task requests, control events, and persisted state.
+
 Enable `devrev/airsync-asana-snap-in` in the Coveralls GitHub integration for coverage reports and pull request checks to appear. The README links to its Coveralls page and displays the coverage badge for `main`. No additional repository secret is required.
 
 # 3. Limitations

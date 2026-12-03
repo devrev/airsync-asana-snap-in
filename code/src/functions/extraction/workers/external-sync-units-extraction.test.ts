@@ -1,5 +1,5 @@
 import { processExtractionTask } from '@devrev/airsync-sdk';
-import { AxiosError, type AxiosResponse } from 'axios';
+import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios';
 
 import { AsanaClient } from '@asana/api-client';
 import { buildExternalSyncUnits, checkUserWorkspaceRole, fetchAllProjects } from '@utils/external-sync-units-helpers';
@@ -78,6 +78,18 @@ describe('external-sync-units-extraction worker', () => {
       adapter.event.payload.event_context.import_slug = 'airdrop-asana-workspace';
 
       await expect(taskFn({ adapter })).resolves.toMatchObject({ status: 'error' });
+      expect(adapter._mockPush).not.toHaveBeenCalled();
+    });
+
+    it('reports the retry delay when Asana throttles workspace discovery', async () => {
+      const error = new AxiosError('Throttled', undefined, undefined, undefined,
+        { status: 429, headers: new AxiosHeaders({ 'retry-after': '18' }) } as AxiosResponse);
+      const getWorkspace = jest.fn().mockRejectedValue(error);
+      jest.mocked(AsanaClient).mockImplementation(() => ({ workspaceId: 'workspace-123', getWorkspace }) as unknown as AsanaClient);
+      const adapter = createMockAdapter();
+      adapter.event.payload.event_context.import_slug = 'airdrop-asana-workspace';
+
+      await expect(taskFn({ adapter })).resolves.toMatchObject({ status: 'error', error: { message: expect.stringContaining('18 seconds') } });
       expect(adapter._mockPush).not.toHaveBeenCalled();
     });
 

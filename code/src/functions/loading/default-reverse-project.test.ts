@@ -74,4 +74,72 @@ describe('workspace reverse project selection', () => {
     expect(next.getProjects).not.toHaveBeenCalled();
     expect(next.adapter.state.defaultProjectSearch).toBeUndefined();
   });
+
+  it('discards the partial match when Asana expires a resumed page cursor', async () => {
+    const first = setup('Intake');
+    first.getProjects
+      .mockResolvedValueOnce({ data: { data: [{ gid: '999', name: 'Intake' }], next_page: { offset: 'next' } } })
+      .mockRejectedValueOnce(new Error('Request interrupted'));
+    await expect(resolveDefaultReverseProject(first.adapter, first.client)).rejects.toThrow('Request interrupted');
+
+    const resumed = setup('Intake', first.adapter.state);
+    resumed.getProjects
+      .mockRejectedValueOnce(new AxiosError('Expired cursor', undefined, undefined, undefined, { status: 400 } as AxiosResponse))
+      .mockResolvedValueOnce({ data: { data: [{ gid: '200', name: 'Intake' }], next_page: null } });
+
+    await expect(resolveDefaultReverseProject(resumed.adapter, resumed.client)).resolves.toBe('200');
+    expect(resumed.getProjects).toHaveBeenLastCalledWith({ limit: 100, offset: undefined });
+    expect(resumed.getReverseSyncProject).toHaveBeenCalledWith('200');
+  });
+
+  it.each([
+    [{ data: [], next_page: null }, 'was not found'],
+    [{ data: [], next_page: {} }, 'invalid project page cursor'],
+    [{ data: { gid: '200' } }, 'invalid project list'],
+  ])('does not save a routing decision from an incomplete project list', async (page, message) => {
+    const { adapter, client, getProjects, postState } = setup('Intake');
+    getProjects.mockResolvedValueOnce({ data: page });
+    await expect(resolveDefaultReverseProject(adapter, client)).rejects.toThrow(message);
+    expect(postState).not.toHaveBeenCalled();
+  });
+
+  it('clears the selection when the configured destination is removed', async () => {
+    const { adapter, client } = setup('200');
+    await resolveDefaultReverseProject(adapter, client);
+    adapter.event.input_data.global_values = {};
+
+    await expect(resolveDefaultReverseProject(adapter, client)).rejects.toThrow('Set Default reverse-sync project');
+    expect(adapter.state.defaultReverseProject).toBeUndefined();
+  });
+
+  it('leaves the previous route intact when a new selection cannot be saved', async () => {
+    const previous = setup('200');
+    await resolveDefaultReverseProject(previous.adapter, previous.client);
+    const { adapter, client, postState } = setup('201', previous.adapter.state);
+    postState.mockRejectedValueOnce(new Error('Write stopped'));
+
+    await expect(resolveDefaultReverseProject(adapter, client)).rejects.toThrow('Write stopped');
+    expect(adapter.state.defaultReverseProject?.projectGid).toBe('200');
+  });
+
+  it('rejects a project URL from another host or a task URL before making any Asana request', async () => {
+    for (const url of ['https://example.com/0/200/list', 'https://app.asana.com/0/200/300']) {
+      const { adapter, client, getProjects, getReverseSyncProject } = setup(url);
+      await expect(resolveDefaultReverseProject(adapter, client)).rejects.toThrow('Enter an Asana project URL');
+      expect(getProjects).not.toHaveBeenCalled();
+      expect(getReverseSyncProject).not.toHaveBeenCalled();
+    }
+  });
+
+  it('surfaces an inaccessible saved GID without switching to another project with the same name', async () => {
+    const previous = setup('Intake');
+    previous.getProjects.mockResolvedValueOnce({ data: { data: [{ gid: '200', name: 'Intake' }], next_page: null } });
+    await resolveDefaultReverseProject(previous.adapter, previous.client);
+    const { adapter, client, getProjects, getReverseSyncProject } = setup('Intake', previous.adapter.state);
+    getReverseSyncProject.mockRejectedValueOnce(new AxiosError('Permission denied', undefined, undefined, undefined,
+      { status: 403 } as AxiosResponse));
+
+    await expect(resolveDefaultReverseProject(adapter, client)).rejects.toThrow('missing or inaccessible');
+    expect(getProjects).not.toHaveBeenCalled();
+  });
 });

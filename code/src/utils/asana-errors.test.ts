@@ -98,4 +98,18 @@ describe('AsanaAccessGuard', () => {
       expect(getProject).toHaveBeenCalledTimes(1);
     }
   });
+
+  it.each([
+    ['200', { gid: '200', is_organization: true }, 'success', 1],
+    ['200', { gid: '200', is_organization: false }, 'error', 1],
+    ['200', { gid: '300', is_organization: true }, 'error', 1],
+    ['300', { gid: '200', is_organization: true }, 'error', 0],
+  ])('checks that workspace sync unit %s matches the connected organization', async (projectId, workspace, status, calls) => {
+    const getWorkspace = jest.fn().mockResolvedValue({ data: { data: workspace } });
+    const client = { workspaceId: '200', projectId, getWorkspace } as unknown as AsanaClient;
+    const result = await new AsanaAccessGuard(client, 'workspace').run(async () => ({ status: 'success' }));
+
+    expect(result.status).toBe(status);
+    expect(getWorkspace).toHaveBeenCalledTimes(calls);
+  });
 });
