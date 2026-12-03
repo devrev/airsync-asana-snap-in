@@ -53,6 +53,15 @@ describe('metadata-extraction worker', () => {
   });
 
   describe('task', () => {
+    it('stops workspace extraction before using project metadata or publishing a schema', async () => {
+      const adapter = createMockAdapter();
+      adapter.event.payload.event_context.import_slug = 'airdrop-asana-workspace';
+
+      await expect(taskFn({ adapter })).resolves.toMatchObject({ status: 'error' });
+      expect(AsanaClient).not.toHaveBeenCalled();
+      expect(adapter.initializeRepos).not.toHaveBeenCalled();
+    });
+
     it('should initialize repos with EXTERNAL_DOMAIN_METADATA item type', async () => {
       const adapter = createMockAdapter();
       await taskFn({ adapter });

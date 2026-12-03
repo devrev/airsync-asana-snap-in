@@ -3,7 +3,7 @@ import { AxiosError, AxiosHeaders, AxiosResponse } from 'axios';
 
 import { AsanaClient } from '@asana/api-client';
 
-import { describeAsanaError, ProjectAccessGuard } from './asana-errors';
+import { AsanaAccessGuard, describeAsanaError } from './asana-errors';
 
 function httpError(status: number, retryAfter?: string): AxiosError {
   return new AxiosError('Fixture failure', undefined, undefined, undefined, {
@@ -42,7 +42,7 @@ describe('Asana common errors', () => {
   });
 });
 
-describe('ProjectAccessGuard', () => {
+describe('AsanaAccessGuard', () => {
   const getProject = jest.fn();
   const client = { getProject } as unknown as AsanaClient;
   const params = {} as ExternalSystemItemLoadingParams<object>;
@@ -52,13 +52,13 @@ describe('ProjectAccessGuard', () => {
   it('stops before calling the phase if its project is missing', async () => {
     getProject.mockRejectedValue(httpError(404));
     const task = jest.fn();
-    const result = await new ProjectAccessGuard(client).run(task);
+    const result = await new AsanaAccessGuard(client).run(task);
     expect(task).not.toHaveBeenCalled();
     expect(result).toMatchObject({ status: 'error', error: { code: AirSyncErrorCode.EXTERNAL_SYNC_UNIT_DELETED } });
   });
 
   it('does not treat an individual missing item as project deletion', async () => {
-    const guard = new ProjectAccessGuard(client);
+    const guard = new AsanaAccessGuard(client);
     const itemFailure = { status: 'error' as const, error: { message: 'Task not found' } };
     const load = guard.protectLoading(jest.fn().mockResolvedValue(itemFailure));
     expect(await guard.run(async () => {
@@ -69,7 +69,7 @@ describe('ProjectAccessGuard', () => {
 
   it.each([401, 403, 404])('preserves a phase error when project HTTP %i appears during loading', async (status) => {
     getProject.mockResolvedValueOnce({}).mockRejectedValue(httpError(status));
-    const guard = new ProjectAccessGuard(client);
+    const guard = new AsanaAccessGuard(client);
     const loadItem = jest.fn().mockResolvedValue({ status: 'error', error: { message: 'Item failed' } });
     const load = guard.protectLoading(loadItem);
     const result = await guard.run(async () => {
@@ -88,14 +88,28 @@ describe('ProjectAccessGuard', () => {
 
   it('keeps an unrelated phase error when the project is accessible', async () => {
     const error: TaskResult = { status: 'error', error: { message: 'Artifact download failed' } };
-    expect(await new ProjectAccessGuard(client).run(async () => error)).toEqual(error);
+    expect(await new AsanaAccessGuard(client).run(async () => error)).toEqual(error);
   });
 
   it('does not probe again when a phase is delayed or times out', async () => {
     for (const result of [{ status: 'delay', delaySeconds: 30 }, { status: 'progress' }] as TaskResult[]) {
       getProject.mockClear();
-      expect(await new ProjectAccessGuard(client).run(async () => result)).toEqual(result);
+      expect(await new AsanaAccessGuard(client).run(async () => result)).toEqual(result);
       expect(getProject).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it.each([
+    ['200', { gid: '200', is_organization: true }, 'success', 1],
+    ['200', { gid: '200', is_organization: false }, 'error', 1],
+    ['200', { gid: '300', is_organization: true }, 'error', 1],
+    ['300', { gid: '200', is_organization: true }, 'error', 0],
+  ])('checks that workspace sync unit %s matches the connected organization', async (projectId, workspace, status, calls) => {
+    const getWorkspace = jest.fn().mockResolvedValue({ data: { data: workspace } });
+    const client = { workspaceId: '200', projectId, getWorkspace } as unknown as AsanaClient;
+    const result = await new AsanaAccessGuard(client, 'workspace').run(async () => ({ status: 'success' }));
+
+    expect(result.status).toBe(status);
+    expect(getWorkspace).toHaveBeenCalledTimes(calls);
   });
 });

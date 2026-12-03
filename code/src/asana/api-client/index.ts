@@ -43,6 +43,7 @@ import {
   SetAsanaParentRequest,
   UpdateAsanaTaskRequest,
 } from '../types';
+import type { WorkspaceResponse } from './generated';
 
 const ASANA_API_BASE_URL = 'https://app.asana.com/api/1.0';
 const ASANA_PAGE_LIMIT = 100;
@@ -229,6 +230,12 @@ export class AsanaClient {
     return this.httpClient.get(`/workspaces/${this.workspaceId}/projects`, { params });
   }
 
+  async getWorkspace(): Promise<AxiosResponse<{ data: WorkspaceResponse }>> {
+    return this.httpClient.get(`/workspaces/${this.workspaceId}`, {
+      params: { opt_fields: 'gid,name,is_organization' },
+    });
+  }
+
   /** Fetch paginated memberships for the configured project. */
   async getMembershipsForProject(params: GetAsanaMembershipsRequest): Promise<AxiosResponse<GetAsanaMembershipsResponse>> {
     return this.httpClient.get(`/memberships`, {
@@ -335,6 +342,13 @@ export class AsanaClient {
   async getProject(): Promise<AxiosResponse<GetAsanaProjectResponse>> {
     return this.httpClient.get(`/projects/${this.projectId}`, {
       params: { opt_fields: PROJECT_FIELDS },
+    });
+  }
+
+  /** Fetch the fields needed to validate a workspace reverse-sync destination. */
+  async getReverseSyncProject(projectGid: string): Promise<AxiosResponse<GetAsanaProjectResponse>> {
+    return this.httpClient.get(`/projects/${projectGid}`, {
+      params: { opt_fields: 'gid,workspace.gid,archived' },
     });
   }
 

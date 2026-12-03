@@ -6,7 +6,8 @@ import {
 import axios from 'axios';
 
 import { AsanaClient } from '@asana/api-client';
-import { ProjectAccessGuard } from '@utils/asana-errors';
+import { ASANA_WORKSPACE_IMPORT_SLUG, ASANA_WORKSPACE_IMPORT_UNAVAILABLE } from '@asana/constants';
+import { AsanaAccessGuard } from '@utils/asana-errors';
 import { handleExtractionError } from '@utils/data-helpers';
 
 import type { ExtractorState } from '../index';
@@ -51,7 +52,12 @@ async function stream({
 }
 
 processExtractionTask<ExtractorState>({
-  task: async ({ adapter }) => new ProjectAccessGuard(new AsanaClient(adapter.event)).run(
-    () => adapter.streamAttachments({ stream, batchSize: ATTACHMENT_BATCH_SIZE })
-  ),
+  task: async ({ adapter }) => {
+    if (adapter.event.payload.event_context.import_slug === ASANA_WORKSPACE_IMPORT_SLUG) {
+      return { status: 'error', error: { message: ASANA_WORKSPACE_IMPORT_UNAVAILABLE } };
+    }
+    return new AsanaAccessGuard(new AsanaClient(adapter.event)).run(
+      () => adapter.streamAttachments({ stream, batchSize: ATTACHMENT_BATCH_SIZE })
+    );
+  },
 });

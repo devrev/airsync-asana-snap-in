@@ -1,6 +1,6 @@
 import { AirSyncEvent, spawn } from '@devrev/airsync-sdk';
 
-import initialDomainMapping from '@asana/initial_domain_mapping.json';
+import { getInitialDomainMapping } from '@asana/domain-mapping';
 import type { WorkspaceRecordCheckpoints } from '@utils/incremental-records';
 import type { PermissionScan } from '@utils/permissions-helpers';
 import type { PolicyCheckpoint } from '@utils/policy-replay';
@@ -92,7 +92,7 @@ const run = async (events: AirSyncEvent[]): Promise<void> => {
     await spawn<ExtractorState>({
       event,
       initialState,
-      initialDomainMapping,
+      initialDomainMapping: getInitialDomainMapping(event.payload.event_context.import_slug),
       baseWorkerPath: __dirname,
     });
   }

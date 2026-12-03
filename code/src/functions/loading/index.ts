@@ -1,9 +1,16 @@
 import { AirSyncEvent, spawn } from '@devrev/airsync-sdk';
 
-import initialDomainMapping from '@asana/initial_domain_mapping.json';
+import { getInitialDomainMapping } from '@asana/domain-mapping';
 
-// eslint-disable-next-line @typescript-eslint/no-empty-object-type
-export interface LoaderState {}
+export interface ReverseProjectSelection {
+  selectionHash: string;
+  workspaceGid: string;
+}
+
+export interface LoaderState {
+  defaultReverseProject?: ReverseProjectSelection & { projectGid: string };
+  defaultProjectSearch?: ReverseProjectSelection & { runId: string; offset?: string; projectGid?: string };
+}
 
 export const initialLoaderState: LoaderState = {};
 
@@ -12,7 +19,7 @@ const run = async (events: AirSyncEvent[]): Promise<void> => {
     await spawn<LoaderState>({
       event,
       initialState: initialLoaderState,
-      initialDomainMapping,
+      initialDomainMapping: getInitialDomainMapping(event.payload.event_context.import_slug),
       baseWorkerPath: __dirname,
     });
   }

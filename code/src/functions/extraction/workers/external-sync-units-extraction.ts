@@ -1,6 +1,7 @@
-import { AirSyncDefaultItemTypes, processExtractionTask } from '@devrev/airsync-sdk';
+import { AirSyncDefaultItemTypes, type ExternalSyncUnit, processExtractionTask } from '@devrev/airsync-sdk';
 
 import { AsanaClient } from '@asana/api-client';
+import { ASANA_WORKSPACE_IMPORT_SLUG } from '@asana/constants';
 import { describeAsanaError } from '@utils/asana-errors';
 import { buildExternalSyncUnits, checkUserWorkspaceRole, fetchAllProjects } from '@utils/external-sync-units-helpers';
 import { serializeError } from '@utils/serialize-error';
@@ -12,6 +13,23 @@ processExtractionTask<ExtractorState>({
     adapter.initializeRepos([{ itemType: AirSyncDefaultItemTypes.EXTERNAL_SYNC_UNITS }]);
 
     const asanaClient = new AsanaClient(adapter.event);
+
+    if (adapter.event.payload.event_context.import_slug === ASANA_WORKSPACE_IMPORT_SLUG) {
+      try {
+        const { data: { data: workspace } } = await asanaClient.getWorkspace();
+        if (!workspace?.gid || workspace.gid !== asanaClient.workspaceId || !workspace.name || workspace.is_organization !== true) {
+          return { status: 'error', error: { message: 'Select a valid Asana organization for the service-account import.' } };
+        }
+        const units: ExternalSyncUnit[] = [{ id: workspace.gid, name: workspace.name, description: 'Asana organization' }];
+        await adapter.getRepo(AirSyncDefaultItemTypes.EXTERNAL_SYNC_UNITS)?.push(units);
+        return { status: 'success' };
+      } catch (error) {
+        const result = describeAsanaError(error, 'workspace');
+        return result.status === 'error' ? result : {
+          status: 'error', error: { message: `Rate limited while verifying the Asana organization. Retry after ${result.delaySeconds} seconds.` },
+        };
+      }
+    }
 
     await checkUserWorkspaceRole(asanaClient);
 

@@ -3,17 +3,19 @@ import type {
   ExternalSystemItem,
   ExternalSystemItemLoadingParams,
   ExternalSystemItemLoadingResponse,
+  ExternalSystemLoadingFunction,
 } from '@devrev/airsync-sdk';
 import { processLoadingTask } from '@devrev/airsync-sdk';
 
 import { AsanaClient } from '@asana/api-client';
-import { ItemType, LinkType } from '@asana/constants';
+import { ASANA_WORKSPACE_IMPORT_SLUG, ItemType, LinkType } from '@asana/constants';
 import { denormalizeComment, denormalizeLink, denormalizeTask } from '@asana/data-denormalization';
-import { ProjectAccessGuard } from '@utils/asana-errors';
+import { AsanaAccessGuard } from '@utils/asana-errors';
 import { toTimestamp } from '@utils/field-extraction-helpers';
 import { handleLoadingError, resolveExternalId, resolveRef } from '@utils/loading-helpers';
 import { serializeError } from '@utils/serialize-error';
 
+import { resolveDefaultReverseProject } from '../default-reverse-project';
 import type { LoaderState } from '../index';
 
 function buildResolver(mappers: ExternalSystemItemLoadingParams<ExternalSystemItem>['mappers'], event: AirSyncEvent) {
@@ -25,14 +27,14 @@ async function createTask({
   item,
   mappers,
   event,
-}: ExternalSystemItemLoadingParams<ExternalSystemItem>): Promise<ExternalSystemItemLoadingResponse> {
+}: ExternalSystemItemLoadingParams<ExternalSystemItem>, workspaceProjectGid?: string): Promise<ExternalSystemItemLoadingResponse> {
   try {
     const resolveId = buildResolver(mappers, event);
     const asanaClient = new AsanaClient(event);
     const { createRequest, sectionGid, tagGids } = await denormalizeTask(item.data, resolveId);
 
     if (createRequest.data) {
-      createRequest.data.projects = [asanaClient.projectId];
+      createRequest.data.projects = [workspaceProjectGid ?? asanaClient.projectId];
     }
     const response = await asanaClient.createTask(createRequest);
     const taskGid = response.data?.data?.gid;
@@ -40,7 +42,7 @@ async function createTask({
 
     if (!taskGid) return { status: 'error', error: { message: `Failed to create task — no GID returned. taskDevrevId=${item.id.devrev}` } };
 
-    if (sectionGid) {
+    if (sectionGid && !workspaceProjectGid) {
       try {
         await asanaClient.addTaskToSection(sectionGid, { data: { task: taskGid } });
       } catch (error) {
@@ -87,7 +89,8 @@ async function updateTask({
     const response = await asanaClient.updateTask(externalId, updateRequest);
     const modifiedAt = response.data?.data?.modified_at;
 
-    if (sectionGid) {
+    // Asana's section API can add a task to the section's project.
+    if (sectionGid && event.payload.event_context.import_slug !== ASANA_WORKSPACE_IMPORT_SLUG) {
       try {
         await asanaClient.addTaskToSection(sectionGid, { data: { task: externalId } });
       } catch (error) {
@@ -132,6 +135,9 @@ async function createSubtask({
       // Create as subtask under the known parent
       response = await asanaClient.createTaskSubtask(parentGid, createRequest);
     } else {
+      if (event.payload.event_context.import_slug === ASANA_WORKSPACE_IMPORT_SLUG) {
+        return { status: 'error', error: { message: 'A new Asana workspace subtask requires a mapped parent task.' } };
+      }
       // Parent not in transformer data (DevRev manages hierarchy via links).
       // Create as a standalone task; link loading will set the parent via setTaskParent.
       if (createRequest.data) {
@@ -278,13 +284,37 @@ const itemTypesToLoad = [
 
 processLoadingTask<LoaderState>({
   task: async ({ adapter }) => {
-    const guard = new ProjectAccessGuard(new AsanaClient(adapter.event));
-    return guard.run(() => adapter.loadItemTypes({
-      itemTypesToLoad: itemTypesToLoad.map((itemType) => ({
-        ...itemType,
-        create: guard.protectLoading(itemType.create),
-        update: guard.protectLoading(itemType.update),
-      })),
-    }), { deferPreflight: true });
+    const workspaceMode = adapter.event.payload.event_context.import_slug === ASANA_WORKSPACE_IMPORT_SLUG;
+    const client = new AsanaClient(adapter.event);
+    const guard = new AsanaAccessGuard(client, workspaceMode ? 'workspace' : 'project');
+    let projectLookup: Promise<string | undefined> | undefined;
+    let pausedProjectLookup = false;
+    const createWorkspaceTask: ExternalSystemLoadingFunction<ExternalSystemItem> = async (params) => {
+      let projectGid;
+      try {
+        projectGid = await (projectLookup ??= resolveDefaultReverseProject(adapter, client));
+      } catch (error) {
+        const result = handleLoadingError(error);
+        if (result.status === 'delay') return result;
+        // The SDK counts item errors as processed. Keep this item pending if its destination could not be resolved.
+        throw Object.assign(new Error(result.error.message), { cause: error });
+      }
+      if (!projectGid || adapter.isTimeout) {
+        pausedProjectLookup = true;
+        throw new Error('Paused while resolving the Asana project for task creation.');
+      }
+      return createTask(params, projectGid);
+    };
+
+    return guard.run(async () => {
+      const result = await adapter.loadItemTypes({
+        itemTypesToLoad: itemTypesToLoad.map((itemType) => ({
+          ...itemType,
+          create: guard.protectLoading(workspaceMode && itemType.itemType === ItemType.TASKS ? createWorkspaceTask : itemType.create),
+          update: guard.protectLoading(itemType.update),
+        })),
+      });
+      return pausedProjectLookup ? { status: 'progress' } : result;
+    }, { deferPreflight: true });
   },
 });

@@ -22,6 +22,18 @@ describe('loading/index', () => {
   });
 
   describe('run', () => {
+    it('sets the import slug on the workspace loading mapping', async () => {
+      const event = { payload: { event_context: { import_slug: 'airdrop-asana-workspace' } } } as any;
+
+      await run([event]);
+
+      expect(mockSpawn).toHaveBeenCalledWith(expect.objectContaining({
+        initialDomainMapping: expect.objectContaining({
+          additional_mappings: expect.objectContaining({ import_slug: 'airdrop-asana-workspace' }),
+        }),
+      }));
+    });
+
     it('should call spawn for each event', async () => {
       const events = [
         { payload: { connection_data: {}, event_context: {} } },

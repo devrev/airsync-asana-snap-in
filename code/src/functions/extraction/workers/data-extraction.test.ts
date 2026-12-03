@@ -79,6 +79,15 @@ describe('data-extraction worker', () => {
   });
 
   describe('task', () => {
+    it('stops workspace extraction before opening repositories or fetching records', async () => {
+      const adapter = createMockAdapter();
+      adapter.event.payload.event_context.import_slug = 'airdrop-asana-workspace';
+
+      await expect(taskFn({ adapter })).resolves.toMatchObject({ status: 'error' });
+      expect(adapter.initializeRepos).not.toHaveBeenCalled();
+      expect(AsanaClient).not.toHaveBeenCalled();
+    });
+
     it('should initialize repos, create client, prepare state, extract all types, and return success', async () => {
       const adapter = createMockAdapter();
       const taskResult = await taskFn({ adapter });

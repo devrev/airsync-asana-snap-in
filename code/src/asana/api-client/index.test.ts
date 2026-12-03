@@ -122,6 +122,22 @@ describe('AsanaClient', () => {
     });
   });
 
+  it('verifies the selected organization by workspace GID', async () => {
+    await createClient().getWorkspace();
+
+    expect(mockGet).toHaveBeenCalledWith('/workspaces/workspace-123', {
+      params: { opt_fields: 'gid,name,is_organization' },
+    });
+  });
+
+  it('fetches the archive status and workspace of the configured reverse destination', async () => {
+    await createClient().getReverseSyncProject('200');
+
+    expect(mockGet).toHaveBeenCalledWith('/projects/200', {
+      params: { opt_fields: 'gid,workspace.gid,archived' },
+    });
+  });
+
   describe('getMembershipsForProject', () => {
     it('should call /memberships with project as parent', async () => {
       const client = createClient();

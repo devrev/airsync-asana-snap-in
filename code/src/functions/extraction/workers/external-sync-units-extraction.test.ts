@@ -1,5 +1,5 @@
 import { processExtractionTask } from '@devrev/airsync-sdk';
-import { AxiosError, type AxiosResponse } from 'axios';
+import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios';
 
 import { AsanaClient } from '@asana/api-client';
 import { buildExternalSyncUnits, checkUserWorkspaceRole, fetchAllProjects } from '@utils/external-sync-units-helpers';
@@ -55,6 +55,44 @@ describe('external-sync-units-extraction worker', () => {
   });
 
   describe('task', () => {
+    it('offers one workspace sync unit for the Asana service-account import', async () => {
+      const getWorkspace = jest.fn().mockResolvedValue({ data: { data: { gid: 'workspace-123', name: 'Test organization', is_organization: true } } });
+      jest.mocked(AsanaClient).mockImplementation(() => ({ workspaceId: 'workspace-123', getWorkspace }) as unknown as AsanaClient);
+      const adapter = createMockAdapter();
+      adapter.event.payload.event_context.import_slug = 'airdrop-asana-workspace';
+
+      await expect(taskFn({ adapter })).resolves.toEqual({ status: 'success' });
+      expect(getWorkspace).toHaveBeenCalledTimes(1);
+      expect(mockFetchAllProjects).not.toHaveBeenCalled();
+      expect(mockCheckUserWorkspaceRole).not.toHaveBeenCalled();
+      expect(adapter._mockPush).toHaveBeenCalledWith([{ id: 'workspace-123', name: 'Test organization', description: 'Asana organization' }]);
+    });
+
+    it.each([
+      { gid: 'workspace-123', name: 'Personal workspace', is_organization: false },
+      { gid: 'another-workspace', name: 'Unexpected organization', is_organization: true },
+    ])('does not offer an invalid workspace sync unit for $name', async (workspace) => {
+      const getWorkspace = jest.fn().mockResolvedValue({ data: { data: workspace } });
+      jest.mocked(AsanaClient).mockImplementation(() => ({ workspaceId: 'workspace-123', getWorkspace }) as unknown as AsanaClient);
+      const adapter = createMockAdapter();
+      adapter.event.payload.event_context.import_slug = 'airdrop-asana-workspace';
+
+      await expect(taskFn({ adapter })).resolves.toMatchObject({ status: 'error' });
+      expect(adapter._mockPush).not.toHaveBeenCalled();
+    });
+
+    it('reports the retry delay when Asana throttles workspace discovery', async () => {
+      const error = new AxiosError('Throttled', undefined, undefined, undefined,
+        { status: 429, headers: new AxiosHeaders({ 'retry-after': '18' }) } as AxiosResponse);
+      const getWorkspace = jest.fn().mockRejectedValue(error);
+      jest.mocked(AsanaClient).mockImplementation(() => ({ workspaceId: 'workspace-123', getWorkspace }) as unknown as AsanaClient);
+      const adapter = createMockAdapter();
+      adapter.event.payload.event_context.import_slug = 'airdrop-asana-workspace';
+
+      await expect(taskFn({ adapter })).resolves.toMatchObject({ status: 'error', error: { message: expect.stringContaining('18 seconds') } });
+      expect(adapter._mockPush).not.toHaveBeenCalled();
+    });
+
     it('should fetch projects, build ESUs, and return success', async () => {
       const mockProjects = [{ gid: '1', name: 'Project 1' }];
       const mockESUs = [{ id: '1', name: 'Project 1' }];
