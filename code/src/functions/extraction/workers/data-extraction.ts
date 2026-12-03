@@ -1,7 +1,7 @@
 import { ExtractionAdapter, processExtractionTask, RepoInterface } from '@devrev/airsync-sdk';
 
 import { AsanaClient } from '@asana/api-client';
-import { ItemType } from '@asana/constants';
+import { ASANA_WORKSPACE_IMPORT_SLUG, ASANA_WORKSPACE_IMPORT_UNAVAILABLE, ItemType } from '@asana/constants';
 import {
   normalizeAsanaAttachment,
   normalizeAsanaComment,
@@ -10,7 +10,7 @@ import {
   normalizeAsanaTask,
 } from '@asana/data-normalization';
 import type { AsanaLink } from '@asana/types';
-import { ProjectAccessGuard } from '@utils/asana-errors';
+import { AsanaAccessGuard } from '@utils/asana-errors';
 import {
   extractGroups,
   extractTags,
@@ -96,10 +96,13 @@ const itemTypesToExtract: ItemTypeToExtract[] = [
 
 processExtractionTask<ExtractorState>({
   task: async ({ adapter }) => {
+    if (adapter.event.payload.event_context.import_slug === ASANA_WORKSPACE_IMPORT_SLUG) {
+      return { status: 'error', error: { message: ASANA_WORKSPACE_IMPORT_UNAVAILABLE } };
+    }
     adapter.initializeRepos(repos);
     const asanaClient = new AsanaClient(adapter.event);
     prepareStateForExtraction(adapter);
-    return new ProjectAccessGuard(asanaClient).run(async () => {
+    return new AsanaAccessGuard(asanaClient).run(async () => {
       for (const itemType of itemTypesToExtract) {
         if (adapter.isTimeout) return { status: 'progress' };
 

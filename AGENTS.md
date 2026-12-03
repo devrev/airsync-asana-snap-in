@@ -4,7 +4,7 @@
 
 DevRev AirSync connector for Asana. Supports bidirectional synchronization: extraction (Asana → DevRev) of tasks, subtasks, users, tags, comments, attachments, links, groups (teams), group memberships, and access rules (project permissions), and loading (DevRev → Asana) of tasks, subtasks, comments, links, and attachments. Supports initial, incremental, and time-scoped syncs.
 
-Runs as a **snap-in** (plug-in) on AWS Lambda using `@devrev/airsync-sdk` 2.3.0. Each sync operates on an **Asana Project** as its sync unit, selected by the user from their workspace.
+Runs as a **snap-in** (plug-in) on AWS Lambda using `@devrev/airsync-sdk` 2.3.0. The regular OAuth and PAT imports use an Asana project as the sync unit. The workspace import under development uses a service-account keyring and offers one sync unit for the selected Asana organization. The workspace path currently stops after discovery pending project-scoped authorization. Its reverse worker reads `default_reverse_sync_project` only for new top-level tasks. The workspace manifest entry leaves loading disabled.
 
 ## Key Concepts
 
@@ -13,7 +13,7 @@ Runs as a **snap-in** (plug-in) on AWS Lambda using `@devrev/airsync-sdk` 2.3.0.
 - **`@devrev/airsync-sdk` SDK**: The core SDK this connector is built on. Public npm package and open-source repo at https://github.com/devrev/adaas-sdk. Handles state persistence between Lambda invocations, file uploads (artifacts), worker orchestration (main thread + worker threads), attachment streaming, event handling, and the AirSync control protocol. Key exports used by this connector: `spawn`, `processExtractionTask`, `processLoadingTask`, `ExtractionAdapter`, `LoadingAdapter`, `TaskResult`, `AirSyncEvent`, `EventType`, `SyncMode`, `RepoInterface`, `NormalizedItem`, `NormalizedAttachment`.
 - **Extraction (forward sync)**: Pulling data from Asana into DevRev.
 - **Loading (reverse sync)**: Pushing data from DevRev back to Asana. Supports tasks, subtasks, comments, links, and attachments.
-- **External Sync Unit (ESU)**: An Asana project — the boundary of a single sync operation.
+- **External Sync Unit (ESU)**: The project selected for a regular import, or the organization selected for workspace discovery.
 - **Sync run**: One end-to-end extract-transform-load execution of a sync unit, comprised of sequential phases.
 - **Initial sync**: The first sync run, triggered manually by the user. Extracts all data from the selected Asana project. Includes the ESU extraction phase.
 - **Incremental (1-way) sync**: Any sync after the initial. Only extracts data created or updated within the time window defined by the platform's `extract_from` and `extract_to` event parameters, using Asana's `modified_since` API parameter (lower bound) and client-side filtering (upper bound).
@@ -102,6 +102,7 @@ airsync-asana-snap-in/
 │   │   │   ├── types.ts               # Asana type definitions
 │   │   │   ├── data-normalization.ts   # Asana → DevRev normalizers
 │   │   │   ├── data-denormalization.ts # DevRev → Asana denormalizers
+│   │   │   ├── domain-mapping.ts              # Selects the mapping's import slug
 │   │   │   ├── initial_domain_mapping.json    # Field-level mapping config
 │   │   │   └── external_domain_metadata.json  # External domain metadata schema
 │   │   ├── functions/
@@ -114,6 +115,7 @@ airsync-asana-snap-in/
 │   │   │   │       └── attachments-extraction.ts
 │   │   │   └── loading/
 │   │   │       ├── index.ts         # Loading orchestrator (spawn + initialState)
+│   │   │       ├── default-reverse-project.ts # Workspace destination lookup and state
 │   │   │       └── workers/
 │   │   │           ├── load-data.ts         # Task, subtask, comment, link loading
 │   │   │           └── load-attachments.ts  # Attachment upload to Asana
@@ -164,6 +166,7 @@ airsync-asana-snap-in/
 | `code/src/functions/extraction/index.ts` | Extraction orchestrator — defines `ExtractorState`, `initialState`, calls `spawn()` |
 | `code/src/functions/extraction/workers/*.ts` | Individual extraction workers (one per phase) |
 | `code/src/functions/loading/index.ts` | Loading orchestrator — defines `LoaderState`, calls `spawn()` |
+| `code/src/functions/loading/default-reverse-project.ts` | Resolves and validates the workspace task destination, saving its GID and an in-progress name lookup in `LoaderState` |
 | `code/src/functions/loading/workers/load-data.ts` | Data loading worker — creates/updates tasks, subtasks, comments, and links in Asana via `adapter.loadItemTypes()` |
 | `code/src/functions/loading/workers/load-attachments.ts` | Attachment loading worker — downloads from DevRev and uploads to Asana via multipart form |
 | `code/src/utils/data-helpers.ts` | Core extraction logic: `extractUsers`, `extractTags`, `extractGroups`, `extractTasks`, subtask/comment/link extraction, pagination (incl. expired-offset recovery via `isExpiredPaginationTokenError`), `prepareStateForExtraction` |

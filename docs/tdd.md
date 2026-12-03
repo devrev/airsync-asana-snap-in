@@ -21,6 +21,16 @@ This document describes the AirSync connector for [Asana](https://asana.com/), e
 
 **Sync unit:** An Asana Project (selected by the user from a workspace).
 
+## Workspace import under development
+
+The `asana-service-account` keyring uses an Asana service-account bearer token and `GET /workspaces` to select an organization. The `airdrop-asana-workspace` import resolves that organization with `GET /workspaces/{workspace_gid}` and emits one external sync unit with the workspace GID. The extraction and loading entry points set the mapping install request's import slug explicitly because SDK 2.3.0 defaults to the first manifest import.
+
+Workspace discovery is implemented. Metadata, data, and attachment workers stop before opening repositories for this import. The existing project policy grants access by record type across the sync unit. Reusing it for the workspace could apply one project's grants to another project's issues. The workspace data path needs project-conditioned grants and a live QA test with disjoint project members, a task shared across both projects, and a membership revocation. Test with both an authorized and an unauthorized DevRev user and verify that the org's default issue permissions preserve the separation.
+
+The optional organization input `default_reverse_sync_project` sets the destination for new top-level Asana tasks. Enter an exact case-sensitive project name, an Asana project URL, or a numeric project GID. Use the URL or GID if multiple projects share a name or the organization is too large for Asana to list projects reliably. The loader checks that the project's GID belongs to the selected organization and that the project is active. It saves the GID against a hash of the setting before issuing the first create and checks that GID again on later worker invocations. A rename keeps routing to the saved GID. Use a URL or GID if worker state is reset and the original name has changed.
+
+An unset, ambiguous, archived, or inaccessible destination fails workspace loading at the pending create. An Asana rate limit keeps the create pending and honors the retry delay. Mapped updates use their Asana task IDs. A workspace subtask requires a resolved Asana parent. Workspace task writes skip section assignments because assigning a section can add a task to another project. The workspace manifest entry leaves loading disabled until project-scoped authorization and the live forward and reverse flows are validated.
+
 # 2. Technical Design
 
 Runtime dependencies include `@devrev/airsync-sdk` 2.3.0 and Axios 1.21.1.
@@ -406,6 +416,7 @@ Loading (DevRev -> Asana) is implemented for tasks, subtasks, comments, links, a
 | `code/src/utils/permissions-helpers.ts`                  | `extractPermissions` — reads project grants, validates the complete listing, and emits or defers the access rule snapshot. |
 | `code/src/utils/incremental-records.ts`                  | Filters unchanged workspace records and bounds persisted upload checkpoints. |
 | `code/src/functions/loading/index.ts`                    | Loading orchestrator — defines `LoaderState`, calls `spawn()`        |
+| `code/src/functions/loading/default-reverse-project.ts`   | Workspace project selection, paginated exact-name lookup, and persisted project GID |
 | `code/src/functions/loading/workers/load-data.ts`        | Task, subtask, comment, and link create/update via `adapter.loadItemTypes()` |
 | `code/src/functions/loading/workers/load-attachments.ts` | Attachment download and upload via `adapter.loadAttachments()`       |
 | `code/src/asana/api-client/index.ts`                     | Write methods: `createTask`, `updateTask`, `createTaskSubtask`, `createTaskComment`, `addTaskDependencies`, `setTaskParent`, `addTaskToSection`, `addTagToTask`, `removeTagFromTask`, `createTaskAttachment` |

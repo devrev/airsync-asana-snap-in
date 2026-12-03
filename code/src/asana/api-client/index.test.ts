@@ -122,6 +122,14 @@ describe('AsanaClient', () => {
     });
   });
 
+  it('verifies the selected organization by workspace GID', async () => {
+    await createClient().getWorkspace();
+
+    expect(mockGet).toHaveBeenCalledWith('/workspaces/workspace-123', {
+      params: { opt_fields: 'gid,name,is_organization' },
+    });
+  });
+
   describe('getMembershipsForProject', () => {
     it('should call /memberships with project as parent', async () => {
       const client = createClient();

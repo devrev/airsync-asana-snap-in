@@ -30,17 +30,27 @@ export function describeAsanaError(error: unknown, scope: 'project' | 'workspace
   return { status: 'error', error: { message: `Asana ${scope} request failed: ${serializeError(error)}`, ...(code && { code }) } };
 }
 
-export class ProjectAccessGuard {
+export class AsanaAccessGuard {
   private failure?: Extract<TaskResult, { status: 'error' }>;
-  private preflight?: ReturnType<ProjectAccessGuard['check']>;
+  private preflight?: ReturnType<AsanaAccessGuard['check']>;
 
-  constructor(private readonly client: AsanaClient) {}
+  constructor(private readonly client: AsanaClient, private readonly scope: 'project' | 'workspace' = 'project') {}
 
   private async check(): Promise<Exclude<TaskResult, { status: 'success' | 'progress' }> | undefined> {
     try {
-      await this.client.getProject();
+      if (this.scope === 'project') {
+        await this.client.getProject();
+      } else {
+        if (!this.client.workspaceId || this.client.workspaceId !== this.client.projectId) {
+          return { status: 'error', error: { message: 'The Asana workspace sync unit must match the connected organization.' } };
+        }
+        const { data: { data: workspace } } = await this.client.getWorkspace();
+        if (workspace?.gid !== this.client.workspaceId || workspace.is_organization !== true) {
+          return { status: 'error', error: { message: 'The service account must access the selected Asana organization.' } };
+        }
+      }
     } catch (error) {
-      return describeAsanaError(error, 'project');
+      return describeAsanaError(error, this.scope);
     }
   }
 

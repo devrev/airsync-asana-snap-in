@@ -29,6 +29,15 @@ functions:
   - name: loading
     description: Loading function
 
+inputs:
+  organization:
+    - name: default_reverse_sync_project
+      description: Destination for new tasks in Asana workspace reverse sync. Enter an exact project name, an Asana project URL, or a project GID.
+      is_required: false
+      field_type: text
+      ui:
+        display_name: Default reverse-sync project
+
 developer_keyrings:
   - name: asana-oauth-secret
     description: OAuth2 client credentials for Asana
@@ -108,6 +117,31 @@ keyring_types:
         Authorization: "Bearer [API_KEY]"
       response_jq: ".data[] | { id: .gid, name: .name }"
 
+  - id: asana-service-account
+    name: Asana Service Account
+    description: Connect an Asana organization using a full-permissions service-account token.
+    kind: "Secret"
+    is_subdomain: false
+    external_system_name: "Asana"
+    secret_config:
+      secret_transform: ".token"
+      fields:
+        - id: token
+          name: Token
+          description: Asana service-account API token
+      token_verification:
+        url: https://app.asana.com/api/1.0/workspaces
+        method: GET
+        headers:
+          Authorization: "Bearer [API_KEY]"
+    organization_data:
+      type: "config"
+      url: https://app.asana.com/api/1.0/workspaces?opt_fields=gid,name,is_organization
+      method: GET
+      headers:
+        Authorization: "Bearer [API_KEY]"
+      response_jq: ".data[] | select(.is_organization == true) | { id: .gid, name: .name }"
+
 imports:
   - slug: airdrop-asana-extractor
     display_name: Asana
@@ -121,3 +155,10 @@ imports:
       - TIME_SCOPED_SYNCS
       - TIME_SCOPED_SYNCS_ADVANCED
       # - COMPUTER_READY
+
+  - slug: airdrop-asana-workspace
+    display_name: Asana Workspace
+    description: Import projects in one Asana organization as a single sync unit.
+    extractor_function: extraction
+    allowed_connection_types:
+      - asana-service-account

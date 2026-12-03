@@ -7,6 +7,8 @@ Asana AirSync connector for DevRev. This is the source of the snap-in published 
 
 Imports include downloadable files for tasks, subtasks, and comments whose attachment sync is enabled in the import configuration.
 
+Workspace import is under development. The **Asana Service Account** connection discovers one sync unit for the selected organization. The optional **Default reverse-sync project** setting accepts an exact project name, Asana project URL, or project GID. It supplies the Asana destination for new tasks when workspace reverse sync is enabled. Workspace data import and reverse sync remain disabled pending project-scoped authorization. See the [workspace import design](docs/tdd.md#workspace-import-under-development).
+
 ## Prerequisites
 
 - Node.js 20+

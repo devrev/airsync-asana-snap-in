@@ -11,15 +11,16 @@ import {
 } from '@devrev/airsync-sdk';
 import path from 'path';
 
-import initialDomainMapping from '@asana/initial_domain_mapping.json';
+import { getInitialDomainMapping } from '@asana/domain-mapping';
 import { initialState } from '@functions/extraction';
+import type { LoaderState } from '@functions/loading';
 import { filterAlreadyMappedAttachments } from '@utils/data-helpers';
 import { resolveExternalId } from '@utils/loading-helpers';
 import { policyGroupKey } from '@utils/policy-replay';
 
 type SavedState = {
   stateVersion: number;
-  connectorState: typeof initialState;
+  connectorState: typeof initialState & LoaderState;
   sdkState: Record<string, unknown>;
 };
 
@@ -85,7 +86,8 @@ describe('SDK v2 migration over HTTP', () => {
     const worker = new Worker(bootstrap, {
       eval: true, stdout: true, stderr: true,
       workerData: {
-        event: input, initialState: structuredClone(initialState), initialDomainMapping,
+        event: input, initialState: structuredClone(initialState),
+        initialDomainMapping: getInitialDomainMapping(input.payload.event_context.import_slug),
         asanaUrl: `${server.baseUrl}/api/1.0`,
         workerPath: path.join(__dirname, 'functions', phase, 'workers', `${workerName}.ts`),
       },
@@ -122,14 +124,14 @@ describe('SDK v2 migration over HTTP', () => {
     }
   }
 
-  function serveLoaderFile(data: Record<string, unknown> = { name: 'Migrated task' }) {
+  function serveLoaderFile(data: Record<string, unknown> = { name: 'Migrated task' }, connectorState = {}) {
     const item = { id: { devrev: 'task-devrev' }, data };
     server.setRoute({ method: 'GET', path: '/internal/airdrop.artifacts.download-url', status: 200,
       body: { download_url: `${server.baseUrl}/loader-file` } });
     server.setRoute({ method: 'GET', path: '/loader-file', status: 200,
       bodyBuffer: gzipSync(`${JSON.stringify(item)}\n`) });
     seedState({
-      ...structuredClone(initialState), snapInVersionId: 'test_snap_in_version_id',
+      ...connectorState, snapInVersionId: 'test_snap_in_version_id',
       fromDevRev: { filesToLoad: [{ id: 'batch', file_name: 'tasks.jsonl', itemType: 'tasks', count: 1,
         lineToProcess: 0, completed: false }] },
     });
@@ -867,6 +869,40 @@ describe('SDK v2 migration over HTTP', () => {
     expect(callback.event_data.error?.message).toContain('Retry in 41 seconds');
   });
 
+  it('discovers one organization without listing individual projects', async () => {
+    server.setRoute({ method: 'GET', path: '/api/1.0/workspaces/workspace', status: 200, body: {
+      data: { gid: 'workspace', name: 'Test organization', is_organization: true },
+    } });
+    const input = event(EventType.StartExtractingExternalSyncUnits);
+    input.payload.event_context.import_slug = 'airdrop-asana-workspace';
+
+    const { callback } = await runWorker('external-sync-units-extraction', input);
+
+    expect(callback.event_type).toBe('EXTERNAL_SYNC_UNIT_EXTRACTION_DONE');
+    expect(callback.event_data.artifacts).toContainEqual(expect.objectContaining({ item_type: 'external_sync_units', item_count: 1 }));
+    expect(server.getRequestCount('GET', '/api/1.0/workspaces/workspace/projects')).toBe(0);
+  });
+
+  it('installs the workspace mapping under its own import slug and blocks project data extraction', async () => {
+    seedState(structuredClone(initialState));
+    server.setRoute({ method: 'GET', path: '/internal/snap-ins.get', status: 200, body: {
+      snap_in: { imports: [{ name: 'airdrop-asana-extractor' }, { name: 'airdrop-asana-workspace' }], snap_in_version: { slug: 'asana-test' } },
+    } });
+    const mappingPath = '/internal/airdrop.recipe.initial-domain-mappings.install';
+    server.setRoute({ method: 'POST', path: mappingPath, status: 200, body: {} });
+    const input = event(EventType.StartExtractingMetadata);
+    input.payload.event_context.import_slug = 'airdrop-asana-workspace';
+
+    const { callback } = await runWorker('metadata-extraction', input);
+
+    expect(callback.event_type).toBe('METADATA_EXTRACTION_ERROR');
+    expect(callback.event_data.error?.message).toContain('requires project-scoped authorization');
+    expect(server.getRequests('POST', mappingPath).map(({ body }) => body)).toEqual([
+      expect.objectContaining({ import_slug: 'airdrop-asana-workspace' }),
+    ]);
+    expect(server.getRequestCount('GET', '/api/1.0/projects/project')).toBe(0);
+  });
+
   it.each([['mapped', 200], ['missing', 404], ['failed', 403]])(
     'resolves reverse IDs and suppresses duplicate attachments for %s mapper lookups', async (_label, status) => {
       const record = { sync_mapper_record: { id: 'mapper-1', external_ids: ['12345'] } };
@@ -893,9 +929,15 @@ describe('SDK v2 migration over HTTP', () => {
         body: { sync_mapper_record: { id: 'mapper-1', external_ids: ['12345'] } } });
       server.setRoute({ method, path: route, status: 200,
         body: { data: { gid: '12345', modified_at: '2026-10-15T07:00:00Z' } } });
-      const { callback, state } = await runWorker('load-data', event(EventType.ContinueLoadingData));
+      const input = event(EventType.ContinueLoadingData);
+      input.input_data.global_values = { default_reverse_sync_project: '567' };
+      const { callback, state } = await runWorker('load-data', input);
       expect(callback.event_type).toBe('DATA_LOADING_DONE');
       expect(server.getRequestCount(method, route)).toBe(1);
+      expect(server.getRequestCount('GET', '/api/1.0/projects/567')).toBe(0);
+      if (status === 404) {
+        expect(server.getRequests(method, route)[0].body).toMatchObject({ data: { projects: ['project'] } });
+      }
       const action = status === 404 ? 'create' : 'update';
       const writes = server.getRequests('POST', `/internal/airdrop.sync-mapper-record.${action}`);
       expect(writes).toHaveLength(1);
@@ -929,6 +971,140 @@ describe('SDK v2 migration over HTTP', () => {
     const { callback } = await runWorker('load-data', event(EventType.ContinueLoadingData));
     expect(callback.event_type).toBe('DATA_LOADING_DONE');
     expect(server.getRequests('PUT', '/api/1.0/tasks/12345')[0].body).toEqual({ data: { name: 'Title only' } });
+  });
+
+  function workspaceLoadingEvent(project?: string) {
+    const input = event(EventType.ContinueLoadingData);
+    input.payload.event_context.import_slug = 'airdrop-asana-workspace';
+    input.payload.event_context.external_sync_unit_id = 'workspace';
+    input.input_data.global_values = project === undefined ? {} : { default_reverse_sync_project: project };
+    server.setRoute({ method: 'GET', path: '/api/1.0/workspaces/workspace', status: 200,
+      body: { data: { gid: 'workspace', is_organization: true } } });
+    return input;
+  }
+
+  const workspaceProjectsPath = '/api/1.0/workspaces/workspace/projects';
+  const workspaceTaskPath = '/api/1.0/tasks';
+  const selectedProjectPath = '/api/1.0/projects/567';
+  const workerStateUpdatePath = '/worker_data_url.update';
+
+  function serveWorkspaceCreate(connectorState?: LoaderState) {
+    serveLoaderFile({ name: 'Workspace task', section: { external: '789' } }, connectorState);
+    server.setRoute({ method: 'GET', path: targetMapperPath, status: 404 });
+    server.setRoute({ method: 'GET', path: selectedProjectPath, status: 200,
+      body: { data: { gid: '567', workspace: { gid: 'workspace' }, archived: false } } });
+    server.setRoute({ method: 'POST', path: workspaceTaskPath, status: 200, body: { data: { gid: '12345' } } });
+  }
+
+  it('creates a workspace task in the configured project and saves the route through the SDK', async () => {
+    serveWorkspaceCreate();
+    server.setRoute({ method: 'GET', path: workspaceProjectsPath, status: 200,
+      body: { data: [{ gid: '567', name: 'Intake' }], next_page: null } });
+
+    const { callback, state } = await runWorker('load-data', workspaceLoadingEvent(' Intake '));
+
+    expect(callback.event_type).toBe('DATA_LOADING_DONE');
+    expect(server.getRequests('POST', workspaceTaskPath)[0].body).toEqual({
+      data: { name: 'Workspace task', projects: ['567'] },
+    });
+    expect(server.getRequestCount('POST', '/api/1.0/sections/789/addTask')).toBe(0);
+    expect(state?.connectorState).toMatchObject({
+      defaultReverseProject: { workspaceGid: 'workspace', projectGid: '567', selectionHash: expect.any(String) },
+    });
+    expect(server.getRequestCount('POST', workerStateUpdatePath)).toBeGreaterThan(1);
+  });
+
+  it('updates a mapped workspace task without resolving the default project', async () => {
+    serveLoaderFile();
+    server.setRoute({ method: 'GET', path: targetMapperPath, status: 200,
+      body: { sync_mapper_record: { id: 'mapper-1', external_ids: ['12345'] } } });
+    server.setRoute({ method: 'PUT', path: '/api/1.0/tasks/12345', status: 200, body: { data: { gid: '12345' } } });
+
+    const { callback } = await runWorker('load-data', workspaceLoadingEvent());
+
+    expect(callback.event_type).toBe('DATA_LOADING_DONE');
+    expect(server.getRequestCount('PUT', '/api/1.0/tasks/12345')).toBe(1);
+    expect(server.getRequestCount('GET', workspaceProjectsPath)).toBe(0);
+  });
+
+  it('resumes a project lookup across two timeouts and pins the same GID for new runs', async () => {
+    let state: SavedState | undefined;
+    for (const [offset, nextOffset, projects] of [
+      [null, 'second', [{ gid: '567', name: 'Intake' }]],
+      ['second', 'third', [{ gid: '678', name: 'Other' }]],
+    ] as const) {
+      server.resetRoutes();
+      serveWorkspaceCreate();
+      if (state) seedState(state);
+      server.setRoute({ method: 'GET', path: workspaceProjectsPath, status: 200, delay: 100,
+        body: { data: projects, next_page: { offset: nextOffset } } });
+      const paused = await runWorker('load-data', workspaceLoadingEvent('Intake'), workspaceProjectsPath);
+      expect(paused.callback.event_type).toBe('DATA_LOADING_PROGRESS');
+      expect(paused.state?.connectorState.defaultProjectSearch).toMatchObject({ offset: nextOffset, projectGid: '567' });
+      expect(paused.state?.sdkState.fromDevRev).toMatchObject({ filesToLoad: [{ lineToProcess: 0, completed: false }] });
+      expect(server.getRequestCount('POST', workspaceTaskPath)).toBe(0);
+      const requests = server.getRequests('GET', workspaceProjectsPath);
+      expect(requests).toHaveLength(1);
+      expect(new URL(requests[0].url, server.baseUrl).searchParams.get('offset')).toBe(offset);
+      state = paused.state;
+    }
+
+    server.resetRoutes();
+    serveWorkspaceCreate();
+    seedState(state);
+    server.setRoute({ method: 'GET', path: workspaceProjectsPath, status: 200, body: { data: [], next_page: null } });
+    const completed = await runWorker('load-data', workspaceLoadingEvent('Intake'));
+    expect(completed.callback.event_type).toBe('DATA_LOADING_DONE');
+    expect(completed.state?.connectorState.defaultProjectSearch).toBeUndefined();
+    expect(new URL(server.getRequests('GET', workspaceProjectsPath)[0].url, server.baseUrl).searchParams.get('offset')).toBe('third');
+    expect(server.getRequestCount('POST', workspaceTaskPath)).toBe(1);
+
+    server.resetRoutes();
+    serveWorkspaceCreate(completed.state?.connectorState);
+    const nextRun = workspaceLoadingEvent('Intake');
+    nextRun.payload.event_context.run_id = 'next-run';
+    server.setRoute({ method: 'GET', path: workspaceProjectsPath, status: 200,
+      body: { data: [{ gid: '567', name: 'Renamed' }, { gid: '678', name: 'Intake' }] } });
+    const later = await runWorker('load-data', nextRun);
+    expect(later.callback.event_type).toBe('DATA_LOADING_DONE');
+    expect(server.getRequestCount('GET', workspaceProjectsPath)).toBe(0);
+    expect(server.getRequests('POST', workspaceTaskPath)[0].body).toMatchObject({ data: { projects: ['567'] } });
+  });
+
+  it.each([
+    [undefined, 'Set Default reverse-sync project'],
+    ['567', 'Default reverse-sync project is missing or inaccessible'],
+    ['https://example.com/0/567/list', 'Enter an Asana project URL'],
+  ])('keeps new workspace tasks pending for an invalid destination (%s)', async (selection, message) => {
+    serveWorkspaceCreate();
+    server.setRoute({ method: 'GET', path: selectedProjectPath, status: 404 });
+    const { callback, state } = await runWorker('load-data', workspaceLoadingEvent(selection));
+    expect(callback.event_type).toBe('DATA_LOADING_ERROR');
+    expect(callback.event_data.error?.message).toContain(message);
+    expect(state?.sdkState.fromDevRev).toMatchObject({ filesToLoad: [{ lineToProcess: 0, completed: false }] });
+    expect(server.getRequestCount('POST', workspaceTaskPath)).toBe(0);
+  });
+
+  it('keeps a workspace create pending when its project selection cannot be saved', async () => {
+    serveWorkspaceCreate();
+    server.setRoute({ method: 'POST', path: workerStateUpdatePath, status: 200,
+      retry: { failureCount: 1, errorStatus: 403 } });
+    const { callback, state } = await runWorker('load-data', workspaceLoadingEvent('https://app.asana.com/0/567/list'));
+    expect(callback.event_type).toBe('DATA_LOADING_ERROR');
+    expect(callback.event_data.error?.message).toContain('Failed to update the state');
+    expect(state?.connectorState.defaultReverseProject).toBeUndefined();
+    expect(server.getRequestCount('GET', workspaceProjectsPath)).toBe(0);
+    expect(server.getRequestCount('POST', workspaceTaskPath)).toBe(0);
+  });
+
+  it('honors the workspace project lookup rate limit without advancing the task', async () => {
+    serveWorkspaceCreate();
+    server.setRoute({ method: 'GET', path: selectedProjectPath, status: 429, headers: { 'Retry-After': '9' } });
+    const { callback, state } = await runWorker('load-data', workspaceLoadingEvent('567'));
+    expect(callback.event_type).toBe('DATA_LOADING_DELAYED');
+    expect(callback.event_data.delay).toBe(9);
+    expect(state?.sdkState.fromDevRev).toMatchObject({ filesToLoad: [{ lineToProcess: 0, completed: false }] });
+    expect(server.getRequestCount('POST', workspaceTaskPath)).toBe(0);
   });
 
   it.each(['23', '0'])('propagates loader Retry-After %s and retains the item cursor', async (retryAfter) => {

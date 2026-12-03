@@ -14,6 +14,9 @@ export const ItemType = {
 
 export type ItemTypeValue = (typeof ItemType)[keyof typeof ItemType];
 
+export const ASANA_WORKSPACE_IMPORT_SLUG = 'airdrop-asana-workspace';
+export const ASANA_WORKSPACE_IMPORT_UNAVAILABLE = 'Asana workspace data import requires project-scoped authorization.';
+
 export const LinkType = {
   IS_DEPENDENT_ON: 'is_dependent_on',
   IS_PARENT_OF: 'is_parent_of',
