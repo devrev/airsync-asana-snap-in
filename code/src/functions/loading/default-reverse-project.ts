@@ -35,17 +35,27 @@ async function findNamedProject(adapter: LoadingAdapter<LoaderState>, client: As
   let offset = resume ? search.offset : undefined;
   let projectGid = resume ? search.projectGid : undefined;
   if (!offset && projectGid) return projectGid;
+  let canRestart = Boolean(offset);
   const seenOffsets = new Set(offset ? [offset] : []);
 
-  do {
-    if (adapter.isTimeout) return undefined;
-    const { data: page } = await client.getProjects({ limit: 100, offset }).catch((error: unknown) => {
-      // Asana can expire an offset between invocations. A retry should restart the search.
+  while (!adapter.isTimeout) {
+    const response = await client.getProjects({ limit: 100, offset }).catch((error: unknown) => {
+      // Asana can expire an offset between invocations. Restart a resumed search at most once.
       if (offset && axios.isAxiosError(error) && error.response?.status === 400) {
         delete adapter.state.defaultProjectSearch;
+        if (canRestart) return undefined;
       }
       throw error;
     });
+    canRestart = false;
+    if (!response) {
+      offset = undefined;
+      projectGid = undefined;
+      seenOffsets.clear();
+      continue;
+    }
+
+    const { data: page } = response;
     if (!Array.isArray(page?.data)) throw new Error('Asana returned an invalid project list.');
     for (const project of page.data) {
       if (project?.name !== name) continue;
@@ -64,13 +74,13 @@ async function findNamedProject(adapter: LoadingAdapter<LoaderState>, client: As
     }
     if (offset) seenOffsets.add(offset);
     adapter.state.defaultProjectSearch = { ...selection, runId, offset, projectGid };
-  } while (offset);
-
-  if (!projectGid) {
-    delete adapter.state.defaultProjectSearch;
-    throw new Error('Default reverse-sync project was not found in the connected Asana organization.');
+    if (!offset) {
+      if (projectGid) return projectGid;
+      delete adapter.state.defaultProjectSearch;
+      throw new Error('Default reverse-sync project was not found in the connected Asana organization.');
+    }
   }
-  return projectGid;
+  return undefined;
 }
 
 /** Resolve the configured destination before a workspace worker creates a top-level task. */

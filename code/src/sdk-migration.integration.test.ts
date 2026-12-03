@@ -13,7 +13,7 @@ import path from 'path';
 
 import { getInitialDomainMapping } from '@asana/domain-mapping';
 import { initialState } from '@functions/extraction';
-import type { LoaderState } from '@functions/loading';
+import { initialLoaderState, type LoaderState } from '@functions/loading';
 import { filterAlreadyMappedAttachments } from '@utils/data-helpers';
 import { resolveExternalId } from '@utils/loading-helpers';
 import { policyGroupKey } from '@utils/policy-replay';
@@ -86,7 +86,7 @@ describe('SDK v2 migration over HTTP', () => {
     const worker = new Worker(bootstrap, {
       eval: true, stdout: true, stderr: true,
       workerData: {
-        event: input, initialState: structuredClone(initialState),
+        event: input, initialState: structuredClone(phase === 'loading' ? initialLoaderState : initialState),
         initialDomainMapping: getInitialDomainMapping(input.payload.event_context.import_slug),
         asanaUrl: `${server.baseUrl}/api/1.0`,
         workerPath: path.join(__dirname, 'functions', phase, 'workers', `${workerName}.ts`),
@@ -1105,6 +1105,27 @@ describe('SDK v2 migration over HTTP', () => {
     expect(callback.event_data.delay).toBe(9);
     expect(state?.sdkState.fromDevRev).toMatchObject({ filesToLoad: [{ lineToProcess: 0, completed: false }] });
     expect(server.getRequestCount('POST', workspaceTaskPath)).toBe(0);
+  });
+
+  it('restarts an expired workspace project cursor and discards matches from the partial search', async () => {
+    serveWorkspaceCreate();
+    server.setRoute({ method: 'GET', path: workspaceProjectsPath, status: 200, delay: 100,
+      body: { data: [{ gid: '666', name: 'Intake' }], next_page: { offset: 'expired' } } });
+    const paused = await runWorker('load-data', workspaceLoadingEvent('Intake'), workspaceProjectsPath);
+    expect(paused.callback.event_type).toBe('DATA_LOADING_PROGRESS');
+    expect(paused.state?.connectorState.defaultProjectSearch).toMatchObject({ offset: 'expired', projectGid: '666' });
+
+    server.resetRoutes();
+    serveWorkspaceCreate();
+    seedState(paused.state);
+    server.setRoute({ method: 'GET', path: workspaceProjectsPath, status: 200,
+      retry: { failureCount: 1, errorStatus: 400 },
+      body: { data: [{ gid: '567', name: 'Intake' }], next_page: null } });
+    const restarted = await runWorker('load-data', workspaceLoadingEvent('Intake'));
+    expect(restarted.callback.event_type).toBe('DATA_LOADING_DONE');
+    const requests = server.getRequests('GET', workspaceProjectsPath);
+    expect(requests.map((request) => new URL(request.url, server.baseUrl).searchParams.get('offset'))).toEqual(['expired', null]);
+    expect(server.getRequests('POST', workspaceTaskPath)[0].body).toMatchObject({ data: { projects: ['567'] } });
   });
 
   it.each(['23', '0'])('propagates loader Retry-After %s and retains the item cursor', async (retryAfter) => {
